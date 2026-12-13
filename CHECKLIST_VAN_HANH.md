@@ -1,5 +1,7 @@
 # CHECKLIST VẬN HÀNH TIVAREK — TUẦN 19
 
+> Checklist lịch sử dành cho SQL Server. Với bản hiện tại, xem [hướng dẫn MySQL/XAMPP](MYSQL_XAMPP.md).
+
 > In bảng này và điền kết quả từng ca. Chỉ thử giao dịch giả trên DB DEV / bản sao DB. Không để tài khoản, mật khẩu, mã tra cứu hay thông tin khách thật trong ảnh chụp và Git.
 
 ## A. Trước khi mở cửa (mỗi ngày)
@@ -60,7 +62,7 @@
 
 1. Dừng thao tác mới trong khu vực bị ảnh hưởng; giữ nguyên log, thời gian và mã đơn/phiếu thử (che token khi báo lỗi).
 2. Kiểm tra `java -version`, profile `dev`/`prod`, `/actuator/health`, kết nối SQL và `TIVAREK_UPLOAD_DIR`.
-3. Chạy lại `KIEM_THU_TUAN19.cmd` trên mã nguồn và `KIEM_THU_WEB_TUAN19.cmd` khi server sẵn sàng.
+3. Chạy lại `KIEM_THU.cmd` trên mã nguồn và `KIEM_THU.cmd web` khi server sẵn sàng.
 4. Nếu sai số liệu tồn/tiền, **không trực tiếp UPDATE/DELETE SQL để chữa cháy**; dừng giao dịch, chụp bằng chứng, đối soát nghiệp vụ trước.
 5. Khôi phục chỉ khi chủ cửa hàng phê duyệt, có bản sao hợp lệ và đã xác định chính xác database đích.
 

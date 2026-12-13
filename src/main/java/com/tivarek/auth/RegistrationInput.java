@@ -28,8 +28,18 @@ public record RegistrationInput(
     String password,
 
     @NotBlank(message="Nhập lại mật khẩu.")
+    @Size(max=72,message="Mật khẩu xác nhận quá dài.")
     String confirmPassword
 ) {
+    public RegistrationInput {
+        username = username == null ? null : username.strip();
+        fullName = fullName == null ? null : fullName.strip();
+        phone = phone == null ? null : phone.strip();
+        email = email == null ? null : email.strip();
+    }
+
+    @Override public String toString() { return "RegistrationInput[redacted]"; }
+
     public static RegistrationInput empty() {
         return new RegistrationInput("","","","","","");
     }

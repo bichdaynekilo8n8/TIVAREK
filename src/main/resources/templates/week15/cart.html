@@ -67,7 +67,7 @@
       <p class="w23-cart-price-label">Tạm tính</p>
       <p class="w23-cart-grand-total" th:text="${#numbers.formatDecimal(cart.total,1,'POINT',0,'COMMA')} + ' đ'">0 đ</p>
       <p class="w23-cart-notice">Giá và số lượng thực tế sẽ được kiểm tra lại khi tạo và xác nhận đơn. Chưa thu tiền trực tuyến.</p>
-      <a class="button w23-cart-checkout" th:href="@{/thanh-toan}">Tiến hành đặt hàng <span aria-hidden="true">↗</span></a>
+      <a class="button w23-cart-checkout" th:if="${cart.ready()}" th:href="@{/thanh-toan}">Tiến hành đặt hàng <span aria-hidden="true">↗</span></a>
       <form method="post" th:action="@{/gio-hang/clear}" data-w23-submit-lock>
         <button class="w23-clear-cart" type="submit">Xóa toàn bộ giỏ hàng</button>
       </form>

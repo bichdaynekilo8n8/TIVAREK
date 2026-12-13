@@ -2,6 +2,7 @@ package com.tivarek.auth;
 
 import com.tivarek.auth.RegistrationService.RegistrationException;
 import jakarta.validation.Valid;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -38,6 +39,8 @@ public class RegistrationController {
         } catch(DataIntegrityViolationException e) {
             // Không lộ chi tiết SQL; lỗi UNIQUE do yêu cầu đăng ký đồng thời cũng được xử lý.
             model.addAttribute("failure","Tên đăng nhập đã tồn tại hoặc thông tin không hợp lệ. Vui lòng kiểm tra lại.");
+        } catch(DataAccessException unavailable) {
+            model.addAttribute("failure","Chưa thể tạo tài khoản. Vui lòng thử lại sau.");
         }
         return "register";
     }
@@ -46,6 +49,6 @@ public class RegistrationController {
         return a!=null && a.isAuthenticated() && !(a instanceof AnonymousAuthenticationToken);
     }
     private static String landing(Authentication a) {
-        return "redirect:"+(a.getAuthorities().stream().anyMatch(x->x.getAuthority().equals("ADMIN_ACCESS"))?"/admin":"/account");
+        return "redirect:"+AccountLanding.path(a);
     }
 }

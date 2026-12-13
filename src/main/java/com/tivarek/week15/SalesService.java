@@ -1,4 +1,5 @@
 package com.tivarek.week15;
+import com.tivarek.week10.LikePattern;
 
 import com.tivarek.week13.StorefrontRepository;
 import com.tivarek.week16.WarrantyIssuanceService;
@@ -25,10 +26,30 @@ import java.util.*;
 @Service
 public class SalesService {
     public record CartLine(String kind,long id,String name,String code,BigDecimal unitPrice,int quantity,BigDecimal total,int available) { }
-    public record CartView(List<CartLine> lines,BigDecimal total) { }
+    public record CartView(List<CartLine> lines,BigDecimal total) {
+        public boolean ready() {
+            return !lines.isEmpty() && lines.stream().allMatch(line -> line.quantity()<=line.available());
+        }
+    }
     public record Receipt(long id,String code,String token) { }
     public record Detail(Map<String,Object> header,List<Map<String,Object>> lines,List<Map<String,Object>> payments,
-                         List<Map<String,Object>> deliveries,List<Map<String,Object>> returns,BigDecimal total,BigDecimal collected) { }
+                         List<Map<String,Object>> deliveries,List<Map<String,Object>> returns,BigDecimal total,BigDecimal collected) {
+        public BigDecimal returnedValue() {
+            BigDecimal result=BigDecimal.ZERO;
+            for(var line:lines) {
+                result=result.add(SaleRefundMath.maximumRefundable(
+                    (BigDecimal)line.get("UnitPrice"),Math.toIntExact(number(line.get("Quantity"))),
+                    (BigDecimal)line.get("DiscountAmount"),(BigDecimal)line.get("TaxRate"),
+                    Math.toIntExact(number(line.get("Returned")))));
+            }
+            return result;
+        }
+        public BigDecimal balance() {return total.subtract(returnedValue()).subtract(collected);}
+        public boolean refundingBeforeShipment() {
+            return "CONFIRMED".equals(header.get("Status")) && payments.stream()
+                .anyMatch(p->"OUT".equals(p.get("Direction")) && "SUCCEEDED".equals(p.get("Status")));
+        }
+    }
 
     private final JdbcTemplate db;
     private final StorefrontRepository storefront;
@@ -39,7 +60,12 @@ public class SalesService {
         this.db=db;this.storefront=storefront;this.audit=audit;this.warranties=warranties;
     }
 
-    public CartView preview(Map<String,Integer> cart) {
+    public CartView preview(Map<String,Integer> cart) { return preview(cart,false); }
+
+    /** Display only. Never silently drop a line when a price or product disappears. */
+    public CartView cartView(Map<String,Integer> cart) { return preview(cart,true); }
+
+    private CartView preview(Map<String,Integer> cart, boolean showUnavailable) {
         if(cart==null || cart.size()>30) throw new SaleProblem("Giỏ hàng không hợp lệ.");
         List<CartLine> lines=new ArrayList<>();BigDecimal total=BigDecimal.ZERO;
         for(var entry:cart.entrySet()) {
@@ -50,8 +76,18 @@ public class SalesService {
             SaleCart.key(kind,id);
             int quantity=entry.getValue()==null?0:entry.getValue();
             if(quantity<1 || quantity>10000 || (kind.equals("DEVICE") && quantity!=1)) throw new SaleProblem("Số lượng vượt giới hạn.");
-            var product=storefront.detail(kind,id);
-            if(product.price()==null || product.price().signum()<0) throw new SaleProblem("Mặt hàng chưa có giá bán.");
+            com.tivarek.week13.StorefrontProductView product;
+            try {
+                product=storefront.detail(kind,id);
+            } catch(com.tivarek.week10.CatalogProblem e) {
+                if(!showUnavailable || e.getStatus()!=org.springframework.http.HttpStatus.NOT_FOUND) throw e;
+                product=null;
+            }
+            if(product==null || product.price()==null || product.price().signum()<0) {
+                if(!showUnavailable) throw new SaleProblem("Mặt hàng chưa có giá bán.");
+                lines.add(new CartLine(kind,id,"Mặt hàng ngừng bán",entry.getKey(),BigDecimal.ZERO,quantity,BigDecimal.ZERO,0));
+                continue;
+            }
             BigDecimal lineTotal=product.price().multiply(BigDecimal.valueOf(quantity));
             lines.add(new CartLine(kind,id,product.name(),product.code(),product.price(),quantity,lineTotal,product.available()));
             total=total.add(lineTotal);
@@ -114,10 +150,10 @@ public class SalesService {
 
     public List<Map<String,Object>> customerOptions(String query) {
         String q=query==null?"":trim(query.trim(),80);
-        String pattern="%"+q.replace("[","[[]").replace("%","[%]").replace("_","[_]")+"%";
+        String pattern=LikePattern.contains(q);
         return db.queryForList("""
             SELECT TOP 150 CustomerID,CustomerCode,FullName,Phone FROM dbo.Customers
-            WHERE FullName LIKE ? OR Phone LIKE ? OR CustomerCode LIKE ?
+            WHERE FullName LIKE ? ESCAPE '~' OR Phone LIKE ? ESCAPE '~' OR CustomerCode LIKE ? ESCAPE '~'
             ORDER BY CustomerID DESC
             """,pattern,pattern,pattern);
     }
@@ -260,6 +296,23 @@ public class SalesService {
         return new Detail(header,lines,payments,deliveries,returns,total,paid);
     }
 
+    /** All callers hold the order lock. A completed sale stays completed even after refunds. */
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void syncStatus(long orderId) {
+        var order=db.queryForMap("SELECT Status FROM dbo.SalesOrders WHERE OrderID=?",orderId);
+        if(!Set.of("CONFIRMED","FULFILLING").contains(order.get("Status")))return;
+        Detail detail=detail(orderId);
+        boolean allShipped=!detail.lines().isEmpty() && detail.lines().stream().allMatch(l->SalesService.number(l.get("Shipped"))>=SalesService.number(l.get("Quantity")));
+        boolean anyShipped=detail.lines().stream().anyMatch(l->SalesService.number(l.get("Shipped"))>0);
+        String next=allShipped && detail.balance().signum()==0?"COMPLETED":anyShipped?"FULFILLING":"CONFIRMED";
+        if(!next.equals(order.get("Status"))) db.update("""
+            UPDATE dbo.SalesOrders SET Status=?,
+                CompletedAt=CASE WHEN ?='COMPLETED' THEN SYSUTCDATETIME() ELSE NULL END
+            WHERE OrderID=?
+            """,next,next,orderId);
+        if("COMPLETED".equals(next)) warranties.issueCompletedSale(orderId);
+    }
+
     public Detail guestDetail(String code,String token,Authentication auth) {
         var rows=db.queryForList("SELECT OrderID,CustomerID FROM dbo.SalesOrders WHERE OrderCode=?",code);
         if(rows.isEmpty()) throw new SaleProblem("Không tìm thấy đơn hàng.");
@@ -290,12 +343,14 @@ public class SalesService {
     public void renewReservations(long orderId) {
         var order=one("SELECT OrderCode,Status FROM dbo.SalesOrders WITH (UPDLOCK,HOLDLOCK) WHERE OrderID=?",orderId);
         if(!"CONFIRMED".equals(order.get("Status"))) throw new SaleProblem("Chỉ có thể giữ lại đơn đã xác nhận nhưng chưa giao.");
-        lockOrderStock(orderId);
+        holdLines(orderId);
+        audit.writeCurrent("SALE_RESERVE_RENEW","SALES_ORDER",(String)order.get("OrderCode"),"Làm mới giữ hàng cho đơn");
+    }
+
+    private void releaseHolds(long orderId) {
         db.update("UPDATE dbo.BulkReservations SET Status='RELEASED' WHERE Status='ACTIVE' AND SaleLineID IN (SELECT SaleLineID FROM dbo.SalesLines WHERE OrderID=?)",orderId);
         db.update("DELETE FROM dbo.ActiveDeviceReservations WHERE ReservationID IN (SELECT r.ReservationID FROM dbo.DeviceReservations r JOIN dbo.SalesLines l ON l.SaleLineID=r.SaleLineID WHERE l.OrderID=?)",orderId);
         db.update("UPDATE dbo.DeviceReservations SET Status='RELEASED' WHERE Status='ACTIVE' AND SaleLineID IN (SELECT SaleLineID FROM dbo.SalesLines WHERE OrderID=?)",orderId);
-        holdLines(orderId);
-        audit.writeCurrent("SALE_RESERVE_RENEW","SALES_ORDER",(String)order.get("OrderCode"),"Làm mới giữ hàng cho đơn");
     }
 
     private void holdLines(long orderId) {
@@ -307,6 +362,9 @@ public class SalesService {
             """,orderId);
         if(lines.isEmpty()) throw new SaleProblem("Đơn hàng không có dòng sản phẩm.");
         lockStock(lines);
+        // Draft reservations may have been created from the inventory screen.
+        // Rebuild only this order's holds atomically, rolling back if allocation fails.
+        releaseHolds(orderId);
         LocalDateTime expiry=LocalDateTime.now(ZoneOffset.UTC).plusDays(7);
         for(var line:lines) {
             long lineId=number(line.get("SaleLineID"));
@@ -333,12 +391,12 @@ public class SalesService {
                 long device=number(line.get("DeviceID"));
                 StockLocks.expireDeviceHold(db,device);
                 var positions=db.queryForList("""
-                    SELECT TOP 1 e.ToLocationID,l.LocationType,l.IsActive FROM dbo.DeviceStockEntries e
+                    SELECT TOP 1 e.ToLocationID,l.LocationType,CASE WHEN l.IsActive=1 THEN 1 ELSE 0 END AS IsActive FROM dbo.DeviceStockEntries e
                     JOIN dbo.InventoryDocuments doc ON doc.InventoryDocID=e.InventoryDocID AND doc.Status='POSTED'
                     LEFT JOIN dbo.StockLocations l ON l.LocationID=e.ToLocationID
                     WHERE e.DeviceID=? ORDER BY doc.OccurredAt DESC,doc.InventoryDocID DESC,e.DeviceEntryID DESC
                     """,device);
-                if(positions.isEmpty() || !"SALEABLE".equals(positions.getFirst().get("LocationType")) || !Boolean.TRUE.equals(positions.getFirst().get("IsActive")))
+                if(positions.isEmpty() || !"SALEABLE".equals(positions.getFirst().get("LocationType")) || number(positions.getFirst().get("IsActive"))!=1)
                     throw new SaleProblem("Máy không có trong kho bán được.");
                 if(count("SELECT COUNT(*) FROM dbo.ActiveDeviceReservations WHERE DeviceID=?",device)>0)
                     throw new SaleProblem("Máy đã được giữ cho đơn hàng khác.");
@@ -357,9 +415,7 @@ public class SalesService {
         if(count("SELECT COUNT(*) FROM dbo.SalesDeliveries d JOIN dbo.InventoryDocuments doc ON doc.InventoryDocID=d.InventoryDocID AND doc.Status='POSTED' WHERE d.OrderID=?",orderId)>0)
             throw new SaleProblem("Đơn đã xuất hàng; hãy dùng quy trình trả hàng.");
         if(detail(orderId).collected().signum()!=0) throw new SaleProblem("Hãy hoàn tiền trước khi hủy đơn đã thanh toán.");
-        db.update("UPDATE dbo.BulkReservations SET Status='RELEASED' WHERE Status='ACTIVE' AND SaleLineID IN (SELECT SaleLineID FROM dbo.SalesLines WHERE OrderID=?)",orderId);
-        db.update("DELETE FROM dbo.ActiveDeviceReservations WHERE ReservationID IN (SELECT r.ReservationID FROM dbo.DeviceReservations r JOIN dbo.SalesLines l ON l.SaleLineID=r.SaleLineID WHERE l.OrderID=?)",orderId);
-        db.update("UPDATE dbo.DeviceReservations SET Status='RELEASED' WHERE Status='ACTIVE' AND SaleLineID IN (SELECT SaleLineID FROM dbo.SalesLines WHERE OrderID=?)",orderId);
+        releaseHolds(orderId);
         db.update("UPDATE dbo.SalesOrders SET Status='CANCELLED' WHERE OrderID=?",orderId);
         audit.writeCurrent("SALE_CANCEL","SALES_ORDER",(String)order.get("OrderCode"),"Đã hủy đơn và nhả giữ tồn");
     }

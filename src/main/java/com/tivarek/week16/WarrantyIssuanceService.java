@@ -92,7 +92,7 @@ public class WarrantyIssuanceService {
             """, orderId);
         for (var row : lines) {
             long line = ((Number) row.get("SaleLineID")).longValue();
-            if (exists("SELECT COUNT(*) FROM dbo.SaleWarranties WHERE SaleLineID=?", line)) continue;
+            if (exists("SELECT COUNT(*) FROM dbo.SaleWarranties WHERE SaleLineID=?", line) || fullyReturned(line)) continue;
             Object device = row.get("DeviceID"), product = row.get("ProductID");
             Policy p = policyForSale(device != null ? "DEVICE" : "BULK",
                 ((Number) (device != null ? device : product)).longValue());
@@ -127,11 +127,18 @@ public class WarrantyIssuanceService {
 
     /** A partial BULK return does not cancel the whole line's warranty. */
     public void voidIfFullyReturned(long saleLineId) {
+        if(fullyReturned(saleLineId))db.update("""
+            UPDATE dbo.Warranties SET Status='VOID'
+            WHERE Status='ACTIVE' AND WarrantyID IN (SELECT WarrantyID FROM dbo.SaleWarranties WHERE SaleLineID=?)
+            """,saleLineId);
+    }
+
+    private boolean fullyReturned(long saleLineId) {
         var source = db.queryForList("""
             SELECT COALESCE(b.Quantity,1) AS Quantity FROM dbo.SalesLines l
             LEFT JOIN dbo.BulkSaleLines b ON b.SaleLineID=l.SaleLineID WHERE l.SaleLineID=?
             """, saleLineId);
-        if(source.isEmpty()) return;
+        if(source.isEmpty()) return false;
         int original=((Number)source.getFirst().get("Quantity")).intValue();
         int returned=db.queryForObject("""
             SELECT COALESCE((SELECT SUM(e.Delta) FROM dbo.ReturnBulkEntries x
@@ -143,11 +150,7 @@ public class WarrantyIssuanceService {
               JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID AND d.Status='POSTED'
               WHERE x.SaleLineID=?),0)
             """,Integer.class,saleLineId,saleLineId);
-        if(returned>=original)db.update("""
-            UPDATE w SET Status='VOID' FROM dbo.Warranties w
-            JOIN dbo.SaleWarranties sw ON sw.WarrantyID=w.WarrantyID
-            WHERE sw.SaleLineID=? AND w.Status='ACTIVE'
-            """,saleLineId);
+        return returned>=original;
     }
 
     private long issue(long policyId, int days, String terms) {

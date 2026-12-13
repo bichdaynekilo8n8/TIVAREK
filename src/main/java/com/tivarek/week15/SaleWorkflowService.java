@@ -1,5 +1,6 @@
 package com.tivarek.week15;
 
+import com.tivarek.week10.Money;
 import com.tivarek.week12.InventoryService;
 import com.tivarek.week12.StockCommand;
 import com.tivarek.week8.AuditService;
@@ -49,11 +50,6 @@ public class SaleWorkflowService {
         int ordered=Math.toIntExact(SalesService.number(line.get("Quantity")));
         int shipped=Math.toIntExact(SalesService.number(line.get("Shipped")));
         if(shipped+quantity>ordered) throw new SaleProblem("Không được giao vượt số lượng đặt.");
-        if("BULK".equals(line.get("Kind"))) {
-            int totalHeld=count("SELECT COALESCE(SUM(Quantity),0) FROM dbo.BulkReservations WHERE SaleLineID=? AND Status='ACTIVE' AND ExpiresAt>SYSUTCDATETIME()",saleLineId);
-            int heldHere=count("SELECT COALESCE(SUM(Quantity),0) FROM dbo.BulkReservations WHERE SaleLineID=? AND LocationID=? AND Status='ACTIVE' AND ExpiresAt>SYSUTCDATETIME()",saleLineId,fromLocation);
-            if(totalHeld>0 && heldHere<quantity)throw new SaleProblem("Hãy xuất từ đúng kho và số lượng đã giữ cho dòng đơn; tránh để tồn giữ không được tiêu thụ.");
-        }
         BigDecimal cost=unitCost((String)line.get("Kind"),line);
         long inventoryDoc=inventory.createDraft(new StockCommand("SALE_ISSUE",(String)line.get("Kind"),
             line.get("ProductID")==null?null:SalesService.number(line.get("ProductID")),
@@ -64,7 +60,6 @@ public class SaleWorkflowService {
             requestKey,orderId,saleLineId,quantity,fromLocation,inventoryDoc);
         db.update("UPDATE dbo.SalesDeliveries SET Carrier=?,TrackingCode=? WHERE InventoryDocID=?",
             optional(carrier,100),optional(tracking,100),inventoryDoc);
-        syncStatus(orderId);
         audit.writeCurrent("SALE_SHIP","SALES_ORDER",String.valueOf(orderId),"Bàn giao dòng "+saleLineId+", số lượng "+quantity);
         return inventoryDoc;
     }
@@ -88,7 +83,10 @@ public class SaleWorkflowService {
             throw new SaleProblem("Mã giao dịch đã được sử dụng cho yêu cầu khác.");
         }
         SalesService.Detail detail=sales.detail(orderId);
-        if(detail.collected().add(amount).compareTo(detail.total())>0) throw new SaleProblem("Thanh toán vượt tổng tiền đơn hàng.");
+        if(detail.refundingBeforeShipment())
+            throw new SaleProblem("Đơn đang hoàn tiền trước khi giao. Hãy hoàn hết và hủy đơn.");
+        if("COMPLETED".equals(detail.header().get("Status")) || amount.compareTo(detail.balance())>0)
+            throw new SaleProblem("Tiền thu vượt số còn phải trả sau khi trừ hàng trả lại.");
         BigDecimal alreadyCollected=amountOrZero("SELECT SUM(Amount) FROM dbo.Payments WHERE OrderID=? AND Direction='IN' AND Status='SUCCEEDED'",orderId);
         if(alreadyCollected.add(amount).compareTo(detail.total())>0)
             throw new SaleProblem("Tổng thu gốc không được vượt giá trị đơn, kể cả khi đã hoàn tiền.");
@@ -96,7 +94,7 @@ public class SaleWorkflowService {
             INSERT INTO dbo.Payments(PaymentCode,OrderID,Direction,Amount,Method,Status,ProviderReference,IdempotencyKey,RecordedBy)
             VALUES (? ,?,'IN',?,?,'SUCCEEDED',?,?,?)
             """,SalesService.code("PAY-"),orderId,amount,method,reference,key,actor());
-        syncStatus(orderId);
+        sales.syncStatus(orderId);
         audit.writeCurrent("SALE_PAYMENT","SALES_ORDER",String.valueOf(orderId),"Đã xác minh và ghi nhận thu "+amount+" bằng "+method);
         return id;
     }
@@ -155,6 +153,7 @@ public class SaleWorkflowService {
         db.update("INSERT INTO dbo.SalesInventoryRequests(RequestKey,OrderID,SaleLineID,OperationType,Quantity,LocationID,InventoryDocID) VALUES (?,?,?,'SALE_RETURN',?,?,?)",
             requestKey,orderId,saleLineId,quantity,destination,doc);
         warranties.voidIfFullyReturned(saleLineId);
+        sales.syncStatus(orderId);
         audit.writeCurrent("SALE_RETURN","SALES_ORDER",String.valueOf(orderId),"Nhận trả dòng "+saleLineId+", số lượng "+quantity+" vào khu cách ly");
         return doc;
     }
@@ -166,6 +165,8 @@ public class SaleWorkflowService {
         var order=lock(orderId,Set.of("CONFIRMED","FULFILLING","COMPLETED"));
         amount=money(amount);method=method(method);String key=key(idempotencyKey);
         String normalizedReference=optional(reference,150);
+        if("BANK_TRANSFER".equals(method) && normalizedReference==null)
+            throw new SaleProblem("Nhập mã tham chiếu ngân hàng đã kiểm tra.");
         var old=db.queryForList("SELECT PaymentID,Amount,Method,Direction,Status,ProviderReference FROM dbo.Payments WHERE IdempotencyKey=?",key);
         if(!old.isEmpty()) {
             var earlier=old.getFirst();
@@ -189,15 +190,9 @@ public class SaleWorkflowService {
         boolean delivered=count("SELECT COUNT(*) FROM dbo.SalesDeliveries d JOIN dbo.InventoryDocuments doc ON doc.InventoryDocID=d.InventoryDocID AND doc.Status='POSTED' WHERE d.OrderID=?",orderId)>0;
         if(delivered) {
             SalesService.Detail detail=sales.detail(orderId);
-            BigDecimal returnedValue=BigDecimal.ZERO;
-            for(var line:detail.lines()) {
-                returnedValue=returnedValue.add(SaleRefundMath.maximumRefundable(
-                    (BigDecimal)line.get("UnitPrice"),
-                    Math.toIntExact(SalesService.number(line.get("Quantity"))),
-                    (BigDecimal)line.get("DiscountAmount"),
-                    (BigDecimal)line.get("TaxRate"),
-                    Math.toIntExact(SalesService.number(line.get("Returned")))));
-            }
+            BigDecimal returnedValue=detail.returnedValue();
+            if("COMPLETED".equals(order.get("Status")) && detail.balance().add(amount).signum()>0)
+                throw new SaleProblem("Hoàn vượt số tiền còn dư sau khi trừ phần hàng đã giữ lại.");
             BigDecimal already=amountOrZero("SELECT SUM(Amount) FROM dbo.Payments WHERE OrderID=? AND Direction='OUT' AND Status='SUCCEEDED'",orderId);
             if(already.add(amount).compareTo(returnedValue)>0) throw new SaleProblem("Hoàn vượt giá trị hàng đã nhận trả.");
         }
@@ -206,24 +201,9 @@ public class SaleWorkflowService {
             VALUES (?,?,'OUT',?,?,'SUCCEEDED',?,?,?)
             """,SalesService.code("RFD-"),orderId,amount,method,normalizedReference,key,actor());
         db.update("INSERT INTO dbo.PaymentRefunds(RefundPaymentID,OriginalPaymentID) VALUES (?,?)",id,originalPaymentId);
-        syncStatus(orderId);
+        sales.syncStatus(orderId);
         audit.writeCurrent("SALE_REFUND","SALES_ORDER",String.valueOf(orderId),"Đã hoàn "+amount+" từ giao dịch "+originalPaymentId);
         return id;
-    }
-
-    private void syncStatus(long orderId) {
-        var order=db.queryForMap("SELECT Status FROM dbo.SalesOrders WHERE OrderID=?",orderId);
-        if(!Set.of("CONFIRMED","FULFILLING","COMPLETED").contains(order.get("Status")))return;
-        SalesService.Detail detail=sales.detail(orderId);
-        boolean allShipped=!detail.lines().isEmpty() && detail.lines().stream().allMatch(l->SalesService.number(l.get("Shipped"))>=SalesService.number(l.get("Quantity")));
-        boolean anyShipped=detail.lines().stream().anyMatch(l->SalesService.number(l.get("Shipped"))>0);
-        String next=allShipped && detail.collected().compareTo(detail.total())>=0?"COMPLETED":anyShipped?"FULFILLING":"CONFIRMED";
-        if(!next.equals(order.get("Status"))) db.update("""
-            UPDATE dbo.SalesOrders SET Status=?,
-                CompletedAt=CASE WHEN ?='COMPLETED' THEN SYSUTCDATETIME() ELSE NULL END
-            WHERE OrderID=?
-            """,next,next,orderId);
-        if("COMPLETED".equals(next)) warranties.issueCompletedSale(orderId);
     }
 
     private Long existingInventoryRequest(String key,long orderId,long saleLineId,String type,int quantity,long locationId) {
@@ -261,7 +241,7 @@ public class SaleWorkflowService {
         return row;
     }
     private static BigDecimal money(BigDecimal value) {
-        if(value==null || value.signum()<=0 || value.scale()>2 || value.precision()>19) throw new SaleProblem("Số tiền phải dương và tối đa 2 chữ số thập phân.");
+        if(!Money.valid(value) || value.signum()==0) throw new SaleProblem("Số tiền phải dương và tối đa 2 chữ số thập phân.");
         return value;
     }
     private static String method(String value) {

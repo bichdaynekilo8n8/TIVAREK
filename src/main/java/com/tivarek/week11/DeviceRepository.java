@@ -1,4 +1,5 @@
 package com.tivarek.week11;
+import com.tivarek.week10.LikePattern;
 import java.util.*;
 import java.math.BigDecimal;
 import java.time.*;
@@ -31,8 +32,8 @@ public class DeviceRepository {
     public List<Device> search(String q,Long productId,Long categoryId,Long brandId,String grade,BigDecimal minPrice,BigDecimal maxPrice,int page) {
         var sql=new StringBuilder(SELECT);List<Object> args=new ArrayList<>();
         if(!q.isBlank()) {
-            String like="%"+q.replace("\\","\\\\").replace("%","\\%").replace("_","\\_").replace("[","\\[")+"%";
-            sql.append(" AND (UPPER(d.AssetTag) LIKE UPPER(?) ESCAPE '\\' OR UPPER(d.ManufacturerSerial) LIKE UPPER(?) ESCAPE '\\' OR UPPER(p.Name) LIKE UPPER(?) ESCAPE '\\')");
+            String like=LikePattern.contains(q);
+            sql.append(" AND (UPPER(d.AssetTag) LIKE UPPER(?) ESCAPE '~' OR UPPER(d.ManufacturerSerial) LIKE UPPER(?) ESCAPE '~' OR UPPER(p.Name) LIKE UPPER(?) ESCAPE '~')");
             args.add(like);args.add(like);args.add(like);
         }
         if(productId!=null) { sql.append(" AND d.ProductID=?");args.add(productId); }

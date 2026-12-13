@@ -9,7 +9,7 @@ set "TIVAREK_DB_PASSWORD="
 echo [TIVAREK] Nhap tai khoan SQL Server khi duoc hoi.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-week9.ps1" -PromptDbCredentials -CleanBuild
 if errorlevel 1 (
-  echo [TIVAREK] Khong the khoi dong. Xem TUAN19_HOAN_CHINH.md.
+  echo [TIVAREK] Khong the khoi dong. Xem NHAT_KY_TUAN.md.
   pause
   exit /b 1
 )

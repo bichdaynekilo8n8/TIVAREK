@@ -10,7 +10,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-week
 if errorlevel 1 goto failed
 goto end
 :failed
-echo [TIVAREK] Production startup failed. See TUAN18_HOAN_CHINH.md.
+echo [TIVAREK] Production startup failed. See NHAT_KY_TUAN.md.
 pause
 exit /b 1
 :end

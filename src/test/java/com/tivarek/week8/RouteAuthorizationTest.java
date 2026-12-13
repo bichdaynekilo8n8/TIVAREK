@@ -14,6 +14,9 @@ import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import static org.mockito.Mockito.*;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestBuilders.formLogin;
+import static org.springframework.security.test.web.servlet.response.SecurityMockMvcResultMatchers.unauthenticated;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -99,5 +102,34 @@ class RouteAuthorizationTest {
     @Test void customerCannotOpenAdmin() throws Exception {
         mvc.perform(get("/admin").with(user("customer").authorities(new SimpleGrantedAuthority("CUSTOMER_SELF_READ"))))
             .andExpect(status().isForbidden());
+    }
+
+    @Test void temporaryDatabaseFailureDoesNotConsumePasswordAttempts() throws Exception {
+        when(users.loadUserByUsername("test.reader"))
+            .thenThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"));
+        mvc.perform(formLogin().user("test.reader").password("SamplePassword99"))
+            .andExpect(redirectedUrl("/login?unavailable")).andExpect(unauthenticated());
+        verify(loginAttempts, never()).failed(any(), any());
+        verify(audit, never()).failedLogin(any());
+    }
+
+    @Test void failedSignInAuditDoesNotRetainSession() throws Exception {
+        String hash = new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder(4).encode("SamplePassword99");
+        when(users.loadUserByUsername("test.reader")).thenReturn(
+            org.springframework.security.core.userdetails.User.withUsername("test.reader").password(hash)
+                .authorities("CUSTOMER_SELF_READ").build());
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
+            .when(audit).writeFor(any(), eq("LOGIN_SUCCESS"), any(), any(), any());
+        mvc.perform(formLogin().user("test.reader").password("SamplePassword99"))
+            .andExpect(redirectedUrl("/login?unavailable")).andExpect(unauthenticated());
+    }
+
+    @Test void signOutStillClearsSessionWhenAuditIsUnavailable() throws Exception {
+        var session = new org.springframework.mock.web.MockHttpSession();
+        doThrow(new org.springframework.dao.DataAccessResourceFailureException("offline"))
+            .when(audit).writeFor(any(), eq("LOGOUT"), any(), any(), any());
+        mvc.perform(post("/logout").session(session).with(user("test.reader")).with(csrf()))
+            .andExpect(redirectedUrl("/login?logout"));
+        assertTrue(session.isInvalid());
     }
 }

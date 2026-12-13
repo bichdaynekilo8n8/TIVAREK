@@ -1,4 +1,5 @@
 package com.tivarek.week13;
+import com.tivarek.week10.LikePattern;
 
 import com.tivarek.week10.CatalogProblem;
 import java.math.BigDecimal;
@@ -55,7 +56,8 @@ public class StorefrontRepository {
           SELECT 'DEVICE',d.DeviceID,d.AssetTag,p.Name,c.Name,b.Name,d.ConditionGrade,d.AskingPrice,
                  CAST(NULL AS nvarchar(600)),
                  (SELECT TOP 1 i.ImageID FROM dbo.DeviceImages i WHERE i.DeviceID=d.DeviceID ORDER BY i.SortOrder,i.ImageID),
-                 CASE WHEN l.LocationType='SALEABLE' AND l.IsActive=1 AND held.DeviceID IS NULL THEN CAST(1 AS bigint) ELSE CAST(0 AS bigint) END,
+                 CASE WHEN l.LocationType='SALEABLE' AND l.IsActive=1 AND
+                    (held.DeviceID IS NULL OR r.Status<>'ACTIVE' OR r.ExpiresAt<=?) THEN CAST(1 AS bigint) ELSE CAST(0 AS bigint) END,
                  p.CategoryID,p.BrandID
           FROM dbo.Devices d
           JOIN dbo.Products p ON p.ProductID=d.ProductID AND p.StockMode='SERIALIZED' AND p.IsActive=1
@@ -64,6 +66,7 @@ public class StorefrontRepository {
           LEFT JOIN LatestDeviceMove movement ON movement.DeviceID=d.DeviceID AND movement.seq=1
           LEFT JOIN dbo.StockLocations l ON l.LocationID=movement.ToLocationID
           LEFT JOIN dbo.ActiveDeviceReservations held ON held.DeviceID=d.DeviceID
+          LEFT JOIN dbo.DeviceReservations r ON r.ReservationID=held.ReservationID
           WHERE d.OwnerCustomerID IS NULL AND d.IsPublished=1 AND d.AskingPrice IS NOT NULL
         )
         """;
@@ -102,8 +105,8 @@ public class StorefrontRepository {
         StringBuilder where = new StringBuilder(" WHERE 1=1");
         List<Object> args = new ArrayList<>();
         if (!s.q().isBlank()) {
-            String term="%" + s.q().replace("[","[[]").replace("%","[%]").replace("_","[_]") + "%";
-            where.append(" AND (UPPER(v.ItemName) LIKE UPPER(?) OR UPPER(v.Code) LIKE UPPER(?) OR UPPER(v.BrandName) LIKE UPPER(?))");
+            String term=LikePattern.contains(s.q());
+            where.append(" AND (UPPER(v.ItemName) LIKE UPPER(?) ESCAPE '~' OR UPPER(v.Code) LIKE UPPER(?) ESCAPE '~' OR UPPER(v.BrandName) LIKE UPPER(?) ESCAPE '~')");
             args.add(term);args.add(term);args.add(term);
         }
         if (s.categoryId()!=null) {where.append(" AND v.CategoryId=?");args.add(s.categoryId());}
@@ -118,7 +121,9 @@ public class StorefrontRepository {
 
     public Results search(StorefrontSearch s) {
         Conditions where=conditions(s);
-        List<Object> countArgs=new ArrayList<>();countArgs.add(LocalDateTime.now(ZoneOffset.UTC));countArgs.addAll(where.params());
+        LocalDateTime now=LocalDateTime.now(ZoneOffset.UTC);
+        List<Object> countArgs=new ArrayList<>(List.of(now,now));
+        countArgs.addAll(where.params());
         Long total=jdbc.queryForObject(CATALOG+"SELECT COUNT(*) FROM PublicCatalog v"+where.sql(),Long.class,countArgs.toArray());
         String order=switch(s.sort()) {
             case "price_asc" -> "v.Price ASC,v.ItemId DESC,v.Kind DESC";
@@ -126,7 +131,7 @@ public class StorefrontRepository {
             case "name" -> "v.ItemName ASC,v.ItemId DESC,v.Kind DESC";
             default -> "v.ItemId DESC,v.Kind DESC";
         };
-        List<Object> args=new ArrayList<>();args.add(countArgs.getFirst());args.addAll(where.params());
+        List<Object> args=new ArrayList<>(countArgs);
         args.add(s.page()*StorefrontSearch.PAGE_SIZE);args.add(StorefrontSearch.PAGE_SIZE);
         var rows=jdbc.query(CATALOG+"SELECT v.* FROM PublicCatalog v"+where.sql()+
              " ORDER BY "+order+" OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",MAPPER,args.toArray());
@@ -135,8 +140,9 @@ public class StorefrontRepository {
 
     public StorefrontProductView detail(String kind,long id) {
         if(id<=0) throw CatalogProblem.missing();
+        LocalDateTime now=LocalDateTime.now(ZoneOffset.UTC);
         return jdbc.query(CATALOG+"SELECT v.* FROM PublicCatalog v WHERE v.Kind=? AND v.ItemId=?",MAPPER,
-                LocalDateTime.now(ZoneOffset.UTC),kind,id)
+                now,now,kind,id)
             .stream().findFirst().orElseThrow(CatalogProblem::missing);
     }
 

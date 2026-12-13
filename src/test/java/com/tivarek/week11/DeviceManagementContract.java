@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.hamcrest.Matchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestBuilders.formLogin;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 abstract class DeviceManagementContract {
@@ -233,10 +234,15 @@ abstract class DeviceManagementContract {
         var s=login("OWNER");long id=create(s,"-ROLLBACK");String oldVersion=version(id);
         long filesBefore;try(var paths=Files.exists(IMAGE_DIRECTORY)?Files.list(IMAGE_DIRECTORY):java.util.stream.Stream.<Path>empty()) { filesBefore=paths.count(); }
         jdbc.update("UPDATE dbo.Users SET LoginName=? WHERE LoginName=?",prefix+"RENAMED",prefix+"OWNER");
-        assertThrows(Exception.class,()->mvc.perform(multipart("/api/admin/devices/"+id+"/images").file(png("rollback.png")).session(s).with(csrf()).param("version",oldVersion)));
+        // A real session is now revoked before a stale actor can submit a write.
+        mvc.perform(get("/api/me").session(s)).andExpect(status().isUnauthorized());
+        assertTrue(s.isInvalid());
+        // Simulate an actor who disappears after the session check, preserving rollback coverage.
+        var missingActor=user(prefix+"OWNER").authorities(() -> "DEVICE_WRITE", () -> "DEVICE_IMAGE_WRITE", () -> "DEVICE_READ");
+        assertThrows(Exception.class,()->mvc.perform(multipart("/api/admin/devices/"+id+"/images").file(png("rollback.png")).with(missingActor).with(csrf()).param("version",oldVersion)));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM dbo.DeviceImages WHERE DeviceID=?",Integer.class,id));assertEquals(oldVersion,version(id));
         try(var paths=Files.list(IMAGE_DIRECTORY)) { assertEquals(filesBefore,paths.count()); }
-        assertThrows(Exception.class,()->mvc.perform(post("/api/admin/devices").session(s).with(csrf()).contentType("application/json").content(payload("-MUSTROLLBACK",""))));
+        assertThrows(Exception.class,()->mvc.perform(post("/api/admin/devices").with(missingActor).with(csrf()).contentType("application/json").content(payload("-MUSTROLLBACK",""))));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM dbo.Devices WHERE AssetTag=?",Integer.class,prefix+"-MUSTROLLBACK"));
     }
 }

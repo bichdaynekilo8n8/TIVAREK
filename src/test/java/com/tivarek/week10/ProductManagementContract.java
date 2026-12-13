@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.hamcrest.Matchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestBuilders.formLogin;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 abstract class ProductManagementContract {
@@ -143,7 +144,12 @@ abstract class ProductManagementContract {
     @Test void auditFailureRollsBackProductWrite() throws Exception {
         var s=login("OWNER");
         jdbc.update("UPDATE dbo.Users SET LoginName=? WHERE LoginName=?",prefix+"RENAMED",prefix+"OWNER");
-        assertThrows(Exception.class,()->mvc.perform(post("/api/admin/products").session(s).with(csrf()).contentType("application/json").content(payload(prefix+"-ROLLBACK","Must rollback",0))));
+        // A real session is now revoked before a stale actor can submit a write.
+        mvc.perform(get("/api/me").session(s)).andExpect(status().isUnauthorized());
+        assertTrue(s.isInvalid());
+        // Simulate an actor who disappears after the session check, preserving rollback coverage.
+        var missingActor=user(prefix+"OWNER").authorities(() -> "PRODUCT_WRITE");
+        assertThrows(Exception.class,()->mvc.perform(post("/api/admin/products").with(missingActor).with(csrf()).contentType("application/json").content(payload(prefix+"-ROLLBACK","Must rollback",0))));
         assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM dbo.Products WHERE SKU=?",Integer.class,prefix+"-ROLLBACK"));
     }
 }

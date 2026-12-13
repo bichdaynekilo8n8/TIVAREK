@@ -1,0 +1,29 @@
+.login-card h1 { font-size: 2rem; margin-top: 14px; }
+.login-story .auth-tagline { color: white; font-size: clamp(2rem, 3.1vw, 2.9rem); line-height: 1.2; font-weight: 750; margin: 24px 0; }
+.auth-shell { max-width: 680px; }
+.auth-shell .wf-form { gap: 8px; }
+.auth-shell .wf-form label:not(:first-of-type) { margin-top: 10px; }
+.auth-shell .wf-form button[type="submit"] { margin-top: 16px; }
+.auth-shell .wf-form .wf-alert { margin: 0; }
+.auth-shell .wf-card p:last-child { margin-bottom: 0; }
+.auth-input { display: flex; gap: 6px; align-items: stretch; }
+.auth-input input { flex: 1 1 auto; min-width: 0; }
+body form[data-auth-form] .auth-input button {
+  padding: 0 14px;
+  min-height: 44px;
+  min-width: 66px;
+  border-radius: 7px;
+  font-weight: 650;
+  border: 1px solid #cad7e1;
+  background: #f3f6fa;
+  color: #163f66;
+  cursor: pointer;
+}
+body form[data-auth-form] .auth-input button:hover { background: #e2edf6; }
+.auth-caps { color: #994520; font-size: .88rem; }
+@media (max-width: 800px) {
+  body .login-layout .login-story { min-height: auto; padding: 16px 22px; }
+  .login-story > div { display: none; }
+  .login-layout { min-height: auto; }
+  body form[data-auth-form] input { font-size: 16px; }
+}

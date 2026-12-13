@@ -10,7 +10,6 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 
 import java.math.BigDecimal;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 
@@ -25,37 +24,44 @@ public class SalePageController {
 
     @GetMapping("/gio-hang")
     public String cart(HttpSession session,Model m) {
-        try {m.addAttribute("cart",sales.preview(SaleCart.get(session)));}
+        try {
+            var cart = sales.cartView(SaleCart.get(session));
+            m.addAttribute("cart",cart);
+            if (!cart.ready() && !cart.lines().isEmpty() && !m.containsAttribute("failure"))
+                m.addAttribute("failure","Một số mặt hàng không còn đủ tồn. Điều chỉnh số lượng hoặc nhập 0 để bỏ mặt hàng.");
+        }
         catch(CatalogProblem|SaleProblem e){m.addAttribute("failure",e.getMessage());m.addAttribute("cart",new SalesService.CartView(java.util.List.of(),BigDecimal.ZERO));}
         return "week15/cart";
     }
     @PostMapping("/gio-hang/add")
     public String add(@RequestParam String kind,@RequestParam long id,@RequestParam(defaultValue="1") int quantity,
                       HttpSession session,RedirectAttributes f) {
-        try {
-            var proposed=new LinkedHashMap<>(SaleCart.get(session));
-            String key=SaleCart.key(kind,id);
-            int previous=proposed.getOrDefault(key,0);
-            if(quantity<1 || quantity>10000 || previous>10000-quantity)throw new SaleProblem("Số lượng không hợp lệ.");
-            proposed.put(key,"DEVICE".equals(kind)?1:previous+quantity);
-            var checked=sales.preview(proposed);
-            for(var line:checked.lines())if(line.quantity()>line.available())throw new SaleProblem("Tồn kho hiện tại không đủ cho số lượng chọn.");
-            SaleCart.put(session,kind,id,proposed.get(key));
-            f.addFlashAttribute("success","Đã thêm sản phẩm vào giỏ hàng.");
-        }catch(SaleProblem|CatalogProblem e){f.addFlashAttribute("failure",e.getMessage());}
-        return "redirect:/gio-hang";
+        return setQuantity(session,kind,id,quantity,true,f);
     }
     @PostMapping("/gio-hang/update")
     public String update(@RequestParam String kind,@RequestParam long id,@RequestParam int quantity,
                          HttpSession session,RedirectAttributes f) {
+        return setQuantity(session,kind,id,quantity,false,f);
+    }
+
+    private String setQuantity(HttpSession session,String kind,long id,int quantity,boolean add,RedirectAttributes f) {
         try {
-            var proposed=new LinkedHashMap<>(SaleCart.get(session));
-            if(quantity==0)proposed.remove(SaleCart.key(kind,id));
-            else proposed.put(SaleCart.key(kind,id),quantity);
-            var checked=sales.preview(proposed);
-            for(var line:checked.lines())if(line.quantity()>line.available())throw new SaleProblem("Số lượng đang chọn vượt tồn khả dụng.");
-            SaleCart.put(session,kind,id,quantity);
-            f.addFlashAttribute("success","Đã cập nhật giỏ hàng.");
+            SaleCart.locked(session, () -> {
+                String key=SaleCart.key(kind,id);
+                int previous=SaleCart.get(session).getOrDefault(key,0);
+                if (quantity < (add ? 1 : 0) || quantity>10000 || (add && previous>10000-quantity))
+                    throw new SaleProblem("Số lượng không hợp lệ.");
+                int total=add ? previous+quantity : quantity;
+                // A stale line elsewhere in this cart must not prevent fixing or removing this one.
+                if(total>0) {
+                    var checked=sales.preview(Map.of(key,total));
+                    if(checked.lines().getFirst().available()<total)
+                        throw new SaleProblem("Số lượng đang chọn vượt tồn khả dụng.");
+                }
+                SaleCart.put(session,kind,id,total);
+                return null;
+            });
+            f.addFlashAttribute("success",add?"Đã thêm sản phẩm vào giỏ hàng.":"Đã cập nhật giỏ hàng.");
         }catch(SaleProblem|CatalogProblem e){f.addFlashAttribute("failure",e.getMessage());}
         return "redirect:/gio-hang";
     }
@@ -74,8 +80,8 @@ public class SalePageController {
     @PostMapping("/thanh-toan")
     public String checkoutPost(@RequestParam String recipientName,@RequestParam String recipientPhone,
                                @RequestParam(required=false) String address,@RequestParam String fulfillmentMethod,
-                               HttpSession session,Authentication auth,RedirectAttributes f) {
-        return submit(false,null,recipientName,recipientPhone,address,fulfillmentMethod,session,auth,f);
+                               @RequestParam(required=false) String cartRevision, HttpSession session,Authentication auth,RedirectAttributes f) {
+        return submit(false,null,recipientName,recipientPhone,address,fulfillmentMethod,cartRevision,session,auth,f);
     }
     @GetMapping("/don-hang/{code}")
     public String receipt(@PathVariable String code,@RequestParam(required=false) String token,Authentication auth,Model m) {
@@ -101,8 +107,8 @@ public class SalePageController {
     public String counterPost(@RequestParam String recipientName,@RequestParam String recipientPhone,
                               @RequestParam(required=false) String address,@RequestParam String fulfillmentMethod,
                               @RequestParam(required=false) Long counterCustomerId,
-                              HttpSession session,Authentication auth,RedirectAttributes f) {
-        return submit(true,counterCustomerId,recipientName,recipientPhone,address,fulfillmentMethod,session,auth,f);
+                              @RequestParam(required=false) String cartRevision, HttpSession session,Authentication auth,RedirectAttributes f) {
+        return submit(true,counterCustomerId,recipientName,recipientPhone,address,fulfillmentMethod,cartRevision,session,auth,f);
     }
     @GetMapping("/admin/orders/{id}")
     public String adminOrder(@PathVariable long id,Authentication a,Model m) {
@@ -170,16 +176,28 @@ public class SalePageController {
     }
 
     private String checkoutView(HttpSession session,Model m) {
-        try{var preview=sales.preview(SaleCart.get(session));m.addAttribute("cart",preview);
-            if(preview.lines().isEmpty())m.addAttribute("failure","Giỏ hàng đang trống, vui lòng chọn sản phẩm.");
+        try{
+            var preview=SaleCart.locked(session, () -> {
+                m.addAttribute("cartRevision",SaleCart.revision(session));
+                return sales.cartView(SaleCart.get(session));
+            });
+            m.addAttribute("cart",preview);
+            if(!m.containsAttribute("failure") && !preview.ready()) m.addAttribute("failure",preview.lines().isEmpty()
+                ? "Giỏ hàng đang trống, vui lòng chọn sản phẩm."
+                : "Không đủ hàng. Vui lòng chỉnh sửa giỏ hàng trước khi đặt.");
         }catch(SaleProblem|CatalogProblem e){m.addAttribute("failure",e.getMessage());m.addAttribute("cart",new SalesService.CartView(java.util.List.of(),BigDecimal.ZERO));}
         return "week15/checkout";
     }
     private String submit(boolean counter,Long counterCustomerId,String name,String phone,String address,String method,
-                          HttpSession session,Authentication a,RedirectAttributes f) {
+                          String cartRevision,HttpSession session,Authentication a,RedirectAttributes f) {
         try{
-            SalesService.Receipt order=sales.create(SaleCart.get(session),name,phone,address,method,counter,counterCustomerId,a);
-            SaleCart.clear(session);
+            SalesService.Receipt order=SaleCart.locked(session, () -> {
+                if (!SaleCart.revision(session).equals(cartRevision))
+                    throw new SaleProblem("Giỏ hàng đã thay đổi hoặc đơn đã được gửi. Vui lòng kiểm tra lại.");
+                var receipt=sales.create(SaleCart.get(session),name,phone,address,method,counter,counterCustomerId,a);
+                SaleCart.clear(session);
+                return receipt;
+            });
             if(counter){f.addFlashAttribute("success","Đã tạo đơn tại quầy. Tiếp tục xác nhận và xuất hàng.");return "redirect:/admin/orders/"+order.id();}
             return "redirect:/don-hang/"+order.code()+"?token="+order.token();
         }catch(SaleProblem|CatalogProblem e){f.addFlashAttribute("failure",e.getMessage());return counter?"redirect:/admin/orders/new":"redirect:/thanh-toan";}
@@ -187,6 +205,7 @@ public class SalePageController {
     private String action(long id,RedirectAttributes f,Runnable task,String success) {
         try{task.run();f.addFlashAttribute("success",success);}
         catch(SaleProblem|com.tivarek.week12.StockProblem e){f.addFlashAttribute("failure",e.getMessage());}
+        catch(org.springframework.dao.DuplicateKeyException e){f.addFlashAttribute("failure","Trùng mã chứng từ hoặc mã giao dịch. Kiểm tra lịch sử trước khi thử lại.");}
         return "redirect:/admin/orders/"+id;
     }
     @ExceptionHandler(SaleProblem.class)

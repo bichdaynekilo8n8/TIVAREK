@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestBuilders.formLogin;
 import static org.springframework.security.test.web.servlet.response.SecurityMockMvcResultMatchers.*;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -114,7 +115,12 @@ abstract class SecurityDatabaseContract {
         // Bỏ Actor trong DB sau khi login: audit phải thất bại và UPDATE phải rollback.
         Long actor=jdbc.queryForObject("SELECT UserID FROM dbo.Users WHERE LoginName=?",Long.class,prefix+"SALES");
         jdbc.update("UPDATE dbo.Users SET LoginName=? WHERE UserID=?",prefix+"RENAMED",actor);
-        assertThrows(Exception.class,() -> mvc.perform(put("/api/admin/customers/"+ownId).session(session).with(csrf()).contentType("application/json")
+        // A real session is now revoked before a stale actor can submit a write.
+        mvc.perform(get("/api/me").session(session)).andExpect(status().isUnauthorized());
+        assertTrue(session.isInvalid());
+        // Simulate an actor who disappears after the session check, preserving rollback coverage.
+        var missingActor=user(prefix+"SALES").authorities(() -> "CUSTOMER_WRITE");
+        assertThrows(Exception.class,() -> mvc.perform(put("/api/admin/customers/"+ownId).with(missingActor).with(csrf()).contentType("application/json")
             .content("{\"fullName\":\"Must rollback\",\"phone\":\"0000000000\"}")));
         assertEquals(before,jdbc.queryForObject("SELECT FullName FROM dbo.Customers WHERE CustomerID=?",String.class,ownId));
     }

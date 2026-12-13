@@ -268,7 +268,8 @@ public class WarrantyService {
         if(count("SELECT COUNT(*) FROM dbo.WarrantyClaimRepairs WHERE ClaimID=? OR RepairTicketID=?",claimId,ticketId)>0)
             throw new WarrantyProblem("Phiếu yêu cầu hoặc phiếu sửa đã được liên kết.");
         var ticket=one("SELECT CustomerID,ReceivedAt,Status FROM dbo.RepairTickets WHERE RepairTicketID=?",ticketId);
-        if(((java.sql.Timestamp)ticket.get("ReceivedAt")).before((java.sql.Timestamp)claim.get("ClaimedAt")))
+        if("CANCELLED".equals(ticket.get("Status"))) throw new WarrantyProblem("Phiếu sửa đã hủy.");
+        if(timestamp(ticket.get("ReceivedAt")).isBefore(timestamp(claim.get("ClaimedAt"))))
             throw new WarrantyProblem("Phiếu sửa phải được tiếp nhận sau yêu cầu bảo hành.");
         var source=db.queryForList("""
             SELECT COALESCE(o.CustomerID,t.CustomerID) AS CustomerID
@@ -288,6 +289,12 @@ public class WarrantyService {
         db.update("INSERT INTO dbo.WarrantyClaimRepairs(ClaimID,RepairTicketID) VALUES (?,?)",claimId,ticketId);
         db.update("INSERT INTO dbo.WarrantyClaimEvents(ClaimID,FromStatus,ToStatus,Note,ActorID) VALUES (?,'APPROVED','APPROVED',?,?)",claimId,"Liên kết phiếu sửa #"+ticketId,actorOrNull());
         audit.writeCurrent("WARRANTY_REPAIR_LINK","WARRANTY_CLAIM",String.valueOf(claimId),"Phiếu sửa #"+ticketId);
+    }
+
+    private static java.time.LocalDateTime timestamp(Object value) {
+        if (value instanceof java.sql.Timestamp ts) return ts.toLocalDateTime();
+        if (value instanceof java.time.LocalDateTime dt) return dt;
+        throw new WarrantyProblem("Thiếu thông tin thời gian của phiếu.");
     }
 
     private long verifiedId(String code,String token,boolean locked) {
