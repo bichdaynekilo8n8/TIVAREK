@@ -80,6 +80,26 @@ class StorefrontIntegrationTest {
         mvc.perform(get("/media/public/devices/"+id+"/images/1")).andExpect(status().isNotFound());
     }
 
+    @Test void expiredDeviceReservationIsNotUnavailableWhileWaitingForCleanup() {
+        long id=device(product("SERIALIZED"));
+        jdbc.update("INSERT INTO dbo.DeviceStockEntries(InventoryDocID,DeviceID,ToLocationID,UnitCost) VALUES (?,?,1,100)",document("POSTED"),id);
+        java.time.LocalDateTime now=java.time.LocalDateTime.now(java.time.ZoneOffset.UTC);
+        jdbc.update("INSERT INTO dbo.DeviceReservations(ReservationID,SaleLineID,ExpiresAt) VALUES (?,?,?)",id,id,now.plusHours(1));
+        jdbc.update("INSERT INTO dbo.ActiveDeviceReservations(DeviceID,ReservationID) VALUES (?,?)",id,id);
+        assertEquals(0,storefront.device(id).product().available());
+        jdbc.update("UPDATE dbo.DeviceReservations SET ExpiresAt=? WHERE ReservationID=?",now.minusHours(1),id);
+        assertEquals(1,storefront.device(id).product().available());
+    }
+
+    @Test void wildcardsInProductNamesAreLiteral() {
+        long a=product("BULK"), b=product("BULK");
+        jdbc.update("UPDATE dbo.Products SET Name=? WHERE ProductID=?","Sạc [M] ~50%_A",a);
+        jdbc.update("UPDATE dbo.Products SET Name=? WHERE ProductID=?","Sạc [M] ~500XA",b);
+        var page=storefront.search(new StorefrontSearch("[M] ~50%_",null,null,null,null,null,null,null,0));
+        assertEquals(1,page.total());
+        assertEquals("Sạc [M] ~50%_A",page.items().getFirst().name());
+    }
+
     @Test void publicSearchIsSafeAndPrivateProductsRemainHidden() throws Exception {
         long unpublished=product("BULK");
         jdbc.update("UPDATE dbo.Products SET IsPublished=0 WHERE ProductID=?",unpublished);

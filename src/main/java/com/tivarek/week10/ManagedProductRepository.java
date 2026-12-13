@@ -21,8 +21,8 @@ public class ManagedProductRepository {
         StringBuilder sql=new StringBuilder(SELECT+" WHERE 1=1");
         List<Object> args=new ArrayList<>();
         if (!q.isBlank()) {
-            String like="%"+q.replace("\\","\\\\").replace("%","\\%").replace("_","\\_").replace("[","\\[")+"%";
-            sql.append(" AND (UPPER(p.SKU) LIKE UPPER(?) ESCAPE '\\' OR UPPER(p.Name) LIKE UPPER(?) ESCAPE '\\')");
+            String like=LikePattern.contains(q);
+            sql.append(" AND (UPPER(p.SKU) LIKE UPPER(?) ESCAPE '~' OR UPPER(p.Name) LIKE UPPER(?) ESCAPE '~')");
             args.add(like);args.add(like);
         }
         if(categoryId!=null) { sql.append(" AND p.CategoryID=?");args.add(categoryId); }

@@ -1,7 +1,6 @@
 package com.tivarek.auth;
 
 import com.tivarek.week8.AuditService;
-import java.nio.charset.StandardCharsets;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
@@ -28,14 +27,11 @@ public class PasswordChangeService {
         Authentication principal = SecurityContextHolder.getContext().getAuthentication();
         if (principal == null || !principal.isAuthenticated())
             throw new PasswordChangeProblem("Vui lòng đăng nhập lại.");
-        if (current == null || current.isBlank() || current.getBytes(StandardCharsets.UTF_8).length > 72)
+        if (!PasswordPolicy.withinLimit(current) || current.isBlank())
             throw new PasswordChangeProblem("Mật khẩu hiện tại không đúng.");
         if (next == null || confirmation == null || !next.equals(confirmation))
             throw new PasswordChangeProblem("Hai mật khẩu mới không trùng nhau.");
-        int bytes = next.getBytes(StandardCharsets.UTF_8).length;
-        if (next.length() < 12 || next.length() > 72 || bytes > 72
-                || next.codePoints().noneMatch(Character::isLetter)
-                || next.codePoints().noneMatch(Character::isDigit))
+        if (!PasswordPolicy.validNewPassword(next))
             throw new PasswordChangeProblem("Mật khẩu mới cần từ 12 ký tự, gồm chữ và số, tối đa 72 byte UTF-8.");
 
         var existing = db.query("SELECT UserID,PasswordHash FROM dbo.Users WHERE LoginName=? AND IsActive=1",

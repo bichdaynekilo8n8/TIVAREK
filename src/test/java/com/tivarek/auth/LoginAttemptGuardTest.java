@@ -15,7 +15,9 @@ class LoginAttemptGuardTest {
         guard.failed("ALICE", "127.0.0.1");
         assertTrue(guard.blocked("alice", "127.0.0.1"));
         assertFalse(guard.blocked("bob", "127.0.0.1"));
-        time.addAndGet(LoginAttemptGuard.BLOCK_MS + 1);
+        time.addAndGet(LoginAttemptGuard.BLOCK_MS - 1500);
+        assertEquals(2, guard.retryAfterSeconds("alice", "127.0.0.1"));
+        time.addAndGet(1501);
         assertFalse(guard.blocked("alice", "127.0.0.1"));
         guard.failed("alice", "127.0.0.1");
         assertFalse(guard.blocked("alice", "127.0.0.1"));

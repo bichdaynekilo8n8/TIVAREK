@@ -1,5 +1,8 @@
 package com.tivarek.config;
 
+import com.tivarek.auth.AccountLanding;
+import com.tivarek.auth.AccountSessionFilter;
+import com.tivarek.auth.PasswordPolicy;
 import com.tivarek.auth.LoginAttemptGuard;
 import com.tivarek.auth.LoginThrottleFilter;
 import com.tivarek.week8.AuditService;
@@ -10,6 +13,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.AuthenticationServiceException;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.core.userdetails.UserDetailsService;
@@ -20,6 +24,8 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.access.intercept.AuthorizationFilter;
+import org.springframework.security.web.authentication.logout.SecurityContextLogoutHandler;
 import org.springframework.security.web.header.writers.StaticHeadersWriter;
 
 @Configuration
@@ -32,7 +38,7 @@ public class SecurityConfig {
             private final BCryptPasswordEncoder bcrypt=new BCryptPasswordEncoder(12);
             @Override public String encode(CharSequence raw) { return bcrypt.encode(raw); }
             @Override public boolean matches(CharSequence raw,String encoded) {
-                if (raw==null || raw.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>72) return false;
+                if (raw==null || !PasswordPolicy.withinLimit(raw.toString())) return false;
                 return bcrypt.matches(raw,encoded);
             }
             @Override public boolean upgradeEncoding(String encoded) { return bcrypt.upgradeEncoding(encoded); }
@@ -125,20 +131,45 @@ public class SecurityConfig {
                     .hasAuthority("CUSTOMER_SELF_READ")
                 .requestMatchers(HttpMethod.GET, "/api/me").authenticated()
                 .anyRequest().denyAll())
+            .addFilterBefore(new AccountSessionFilter(users), AuthorizationFilter.class)
             .addFilterBefore(new LoginThrottleFilter(loginAttempts), UsernamePasswordAuthenticationFilter.class)
             .headers(h -> h.addHeaderWriter(privacyHeaders).addHeaderWriter(new StaticHeadersWriter("Referrer-Policy", "no-referrer")))
             .formLogin(f -> f.loginPage("/login").failureHandler((request,response,exception) -> {
-                loginAttempts.failed(request.getParameter("username"), request.getRemoteAddr());
-                audit.failedLogin(request.getParameter("username"));
+                if (exception instanceof AuthenticationServiceException) {
+                    // Infrastructure failures are not incorrect passwords.
+                    response.sendRedirect(request.getContextPath()+"/login?unavailable");
+                    return;
+                }
+                String supplied = request.getParameter("username");
+                loginAttempts.failed(supplied, request.getRemoteAddr());
+                try {
+                    audit.failedLogin(supplied == null ? null : supplied.strip());
+                } catch (RuntimeException unavailable) {
+                    LOG.warn("Could not record failed sign-in ({})", unavailable.getClass().getSimpleName());
+                }
                 response.sendRedirect(request.getContextPath()+"/login?error");
             }).permitAll().successHandler((request,response,auth) -> {
+                try {
+                    audit.writeFor(auth,"LOGIN_SUCCESS","USER",auth.getName(),"Đăng nhập thành công");
+                } catch (RuntimeException unavailable) {
+                    // The form-login filter has already persisted the context at this point.
+                    new SecurityContextLogoutHandler().logout(request, response, auth);
+                    LOG.warn("Sign-in audit unavailable ({})", unavailable.getClass().getSimpleName());
+                    response.sendRedirect(request.getContextPath()+"/login?unavailable");
+                    return;
+                }
                 loginAttempts.succeeded(auth.getName(), request.getRemoteAddr());
-                audit.writeFor(auth,"LOGIN_SUCCESS","USER",auth.getName(),"Đăng nhập thành công");
-                boolean admin=auth.getAuthorities().stream().anyMatch(a -> a.getAuthority().equals("ADMIN_ACCESS"));
-                response.sendRedirect(request.getContextPath()+(admin ? "/admin" : "/account"));
+                response.sendRedirect(request.getContextPath()+AccountLanding.path(auth));
             }))
             .logout(l -> l.addLogoutHandler((request,response,auth) -> {
-                if (auth != null) audit.writeFor(auth,"LOGOUT","USER",auth.getName(),"Đăng xuất");
+                if (auth != null) {
+                    try {
+                        audit.writeFor(auth,"LOGOUT","USER",auth.getName(),"Đăng xuất");
+                    } catch (RuntimeException unavailable) {
+                        // Logging must not interrupt Spring's remaining session/cookie cleanup.
+                        LOG.warn("Could not record sign-out ({})", unavailable.getClass().getSimpleName());
+                    }
+                }
             }).logoutSuccessUrl("/login?logout").deleteCookies("JSESSIONID"))
             .exceptionHandling(e -> e
                 .authenticationEntryPoint((request,response,exception) -> {

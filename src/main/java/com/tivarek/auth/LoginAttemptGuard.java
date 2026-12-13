@@ -27,13 +27,18 @@ public class LoginAttemptGuard {
     LoginAttemptGuard(LongSupplier clock) { this.clock = clock; }
 
     public boolean blocked(String username, String remoteAddress) {
+        return retryAfterSeconds(username, remoteAddress) > 0;
+    }
+
+    public long retryAfterSeconds(String username, String remoteAddress) {
         long now = clock.getAsLong();
         String user = userKey(username, remoteAddress);
         String ip = ipKey(remoteAddress);
-        if (blockedKey(user, now) || blockedKey(ip, now)) return true;
-        if (attempts.size() < MAX_ENTRIES || attempts.containsKey(user) || attempts.containsKey(ip)) return false;
+        long remaining = Math.max(blockUntil(user), blockUntil(ip)) - now;
+        if (remaining > 0) return (remaining + 999) / 1000;
+        if (attempts.size() < MAX_ENTRIES || attempts.containsKey(user) || attempts.containsKey(ip)) return 0;
         cleanup(now);
-        return attempts.size() >= MAX_ENTRIES;
+        return attempts.size() >= MAX_ENTRIES ? BLOCK_MS / 1000 : 0;
     }
 
     public void failed(String username, String remoteAddress) {
@@ -48,18 +53,18 @@ public class LoginAttemptGuard {
         // Other accounts may still be under attack from the same address.
     }
 
-    private boolean blockedKey(String key, long now) {
+    private long blockUntil(String key) {
         Attempt state = attempts.get(key);
-        return state != null && state.blockUntil > now;
+        return state == null ? 0 : state.blockUntil;
     }
 
     private void addFailure(String key, int threshold, long now) {
         if (attempts.size() >= MAX_ENTRIES && !attempts.containsKey(key)) cleanup(now);
         if (attempts.size() >= MAX_ENTRIES && !attempts.containsKey(key)) return;
         attempts.compute(key, (k, old) -> {
+            if (old != null && old.blockUntil > now) return old;
             if (old == null || now - old.windowStart >= WINDOW_MS)
                 return new Attempt(now, 1, 0);
-            if (old.blockUntil > now) return old;
             // One fresh attempt is allowed after the cooldown expires.
             if (old.blockUntil > 0) return new Attempt(now, 1, 0);
             int count = old.failures + 1;

@@ -1,6 +1,5 @@
 package com.tivarek.auth;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.PreparedStatement;
 import java.util.Locale;
 import java.util.Objects;
@@ -9,7 +8,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 /** Đăng ký là một giao dịch: Users + UserRoles + Customers + AuditLogs. */
@@ -22,7 +20,7 @@ public class RegistrationService {
         this.jdbc=jdbc;this.encoder=encoder;
     }
 
-    @Transactional(isolation=Isolation.SERIALIZABLE)
+    @Transactional
     public long register(RegistrationInput form) {
         if(form==null) throw new RegistrationException("Thông tin đăng ký không hợp lệ.");
         String username=form.username()==null?"":form.username().strip().toLowerCase(Locale.ROOT);
@@ -36,19 +34,16 @@ public class RegistrationService {
             throw new RegistrationException("Họ tên, tên đăng nhập, email hoặc số điện thoại không hợp lệ.");
         if(password==null || form.confirmPassword()==null || !password.equals(form.confirmPassword()))
             throw new RegistrationException("Hai mật khẩu không trùng nhau.");
-        int bytes=password.getBytes(StandardCharsets.UTF_8).length;
-        if(password.length()<12 || password.length()>72 || bytes>72 ||
-            password.codePoints().noneMatch(Character::isLetter) ||
-            password.codePoints().noneMatch(Character::isDigit))
+        if (!PasswordPolicy.validNewPassword(password))
             throw new RegistrationException("Mật khẩu cần ít nhất 12 ký tự, gồm chữ và số, tối đa 72 byte UTF-8.");
 
-        // SERIALIZABLE bảo vệ hai yêu cầu đồng thời; luôn chỉ tạo role CUSTOMER phía server.
+        // This is a friendly precheck only. All new logins are lower-case; the unique
+        // LoginName key arbitrates concurrent sign-ups, without locking the whole table.
         Integer existing=jdbc.queryForObject("SELECT COUNT(*) FROM dbo.Users WHERE LOWER(LoginName)=?",Integer.class,username);
         if(existing!=null && existing>0)
             throw new RegistrationException("Tên đăng nhập đã được sử dụng. Hãy chọn tên khác.");
 
-        // Validate required reference data before any insert. SERIALIZABLE holds the role read
-        // until commit; the insertion count below remains a second consistency check.
+        // Check reference data before any insert; verify it again on role assignment.
         Integer customerRoles=jdbc.queryForObject(
             "SELECT COUNT(*) FROM dbo.Roles WHERE RoleCode='CUSTOMER'",Integer.class);
         if (customerRoles==null || customerRoles!=1) throw new RegistrationException(

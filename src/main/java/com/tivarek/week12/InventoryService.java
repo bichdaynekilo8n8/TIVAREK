@@ -1,5 +1,7 @@
 package com.tivarek.week12;
 
+import com.tivarek.week10.Money;
+import com.tivarek.week15.SalesService;
 import com.tivarek.week8.AuditService;
 import com.tivarek.week22.StockLocks;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,7 +21,10 @@ import java.util.*;
 public class InventoryService {
     private final JdbcTemplate db;
     private final AuditService audit;
-    public InventoryService(JdbcTemplate db, AuditService audit) { this.db=db; this.audit=audit; }
+    private final SalesService sales;
+    public InventoryService(JdbcTemplate db, AuditService audit, SalesService sales) {
+        this.db=db; this.audit=audit; this.sales=sales;
+    }
 
     public List<Map<String,Object>> locations() { return db.queryForList("SELECT LocationID,LocationCode,Name,LocationType,IsActive FROM dbo.StockLocations ORDER BY Name"); }
     public List<Map<String,Object>> suppliers() { return db.queryForList("SELECT SupplierID,SupplierCode,Name FROM dbo.Suppliers ORDER BY Name"); }
@@ -52,7 +57,7 @@ public class InventoryService {
     @PreAuthorize("hasAuthority('STOCK_ISSUE')")
     @Transactional(isolation=Isolation.SERIALIZABLE)
     public long reserveBulk(long saleLineId,long locationId,int quantity,int minutes) {
-        validateExpiry(quantity,minutes);activeLocation(locationId);
+        validateExpiry(quantity,minutes);saleableLocation(locationId);
         var sale=one("""
           SELECT b.ProductID,b.Quantity,o.Status FROM dbo.BulkSaleLines b
           JOIN dbo.SalesLines sl ON sl.SaleLineID=b.SaleLineID JOIN dbo.SalesOrders o WITH (UPDLOCK,HOLDLOCK) ON o.OrderID=sl.OrderID WHERE b.SaleLineID=?
@@ -137,7 +142,9 @@ public class InventoryService {
         WHERE doc.Status='POSTED' AND NOT EXISTS (
           SELECT 1 FROM dbo.DeviceStockEntries y JOIN dbo.InventoryDocuments dy ON dy.InventoryDocID=y.InventoryDocID
           WHERE y.DeviceID=x.DeviceID AND dy.Status='POSTED'
-          AND (dy.OccurredAt>doc.OccurredAt OR (dy.OccurredAt=doc.OccurredAt AND y.DeviceEntryID>x.DeviceEntryID)))
+          AND (dy.OccurredAt>doc.OccurredAt
+               OR (dy.OccurredAt=doc.OccurredAt AND dy.InventoryDocID>doc.InventoryDocID)
+               OR (dy.InventoryDocID=doc.InventoryDocID AND y.DeviceEntryID>x.DeviceEntryID)))
         ORDER BY d.AssetTag
         """); }
 
@@ -165,7 +172,10 @@ public class InventoryService {
                 SELECT COUNT(*) FROM dbo.DeviceStockEntries e JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID
                 WHERE e.ToLocationID=? AND d.Status='POSTED' AND NOT EXISTS (
                     SELECT 1 FROM dbo.DeviceStockEntries n JOIN dbo.InventoryDocuments nd ON nd.InventoryDocID=n.InventoryDocID
-                    WHERE n.DeviceID=e.DeviceID AND nd.Status='POSTED' AND n.DeviceEntryID>e.DeviceEntryID)
+                    WHERE n.DeviceID=e.DeviceID AND nd.Status='POSTED'
+                      AND (nd.OccurredAt>d.OccurredAt
+                          OR (nd.OccurredAt=d.OccurredAt AND nd.InventoryDocID>d.InventoryDocID)
+                          OR (nd.InventoryDocID=d.InventoryDocID AND n.DeviceEntryID>e.DeviceEntryID)))
                 """,locationId)) throw new StockProblem("Vị trí còn thiết bị serial, phải chuyển hết trước khi đóng.");
             if(exists("SELECT COUNT(*) FROM dbo.BulkReservations WHERE LocationID=? AND Status='ACTIVE' AND ExpiresAt>SYSUTCDATETIME()",locationId)) throw new StockProblem("Vị trí còn hàng đang được giữ.");
         }
@@ -191,7 +201,7 @@ public class InventoryService {
         if (!Set.of("BULK","DEVICE").contains(itemType)) throw new StockProblem("Chọn hàng theo số lượng hoặc thiết bị.");
         if (c.quantity()<=0 || c.quantity()>1_000_000 || (itemType.equals("DEVICE") && c.quantity()!=1)) throw new StockProblem("Số lượng không hợp lệ.");
         BigDecimal cost=c.unitCost()==null?BigDecimal.ZERO:c.unitCost();
-        if (cost.signum()<0 || cost.scale()>2 || cost.precision()>19) throw new StockProblem("Đơn giá nhập không hợp lệ.");
+        if (!Money.valid(cost)) throw new StockProblem("Đơn giá nhập không hợp lệ.");
         String reason=required(c.reason(),2000,"Lý do");
         requireAuthority(type);
         if (type.equals("RECEIPT") && !exists("SELECT COUNT(*) FROM dbo.Suppliers WHERE SupplierID=?",c.supplierId())) throw new StockProblem("Chọn nhà cung cấp hợp lệ.");
@@ -201,7 +211,8 @@ public class InventoryService {
         if (type.equals("RECEIPT")) { from=null; if(to==null) throw new StockProblem("Nhập kho cần vị trí nhận."); }
         if (type.equals("SALE_ISSUE")) { to=null; if(from==null) throw new StockProblem("Xuất kho cần vị trí xuất."); }
         if (type.equals("ADJUSTMENT") && (from==null)==(to==null)) throw new StockProblem("Điều chỉnh tăng: chỉ chọn vị trí đến; giảm: chỉ chọn vị trí đi.");
-        if (from!=null) activeLocation(from);
+        if (type.equals("SALE_ISSUE")) saleableLocation(from);
+        else if (from!=null) activeLocation(from);
         if (to!=null) activeLocation(to);
         long actor=actorId();
         String code="INV-"+UUID.randomUUID().toString().replace("-","").substring(0,24).toUpperCase(Locale.ROOT);
@@ -233,7 +244,24 @@ public class InventoryService {
         var doc=one("SELECT DocumentCode,DocumentType,Status FROM dbo.InventoryDocuments WHERE InventoryDocID=?",docId);
         if(!"DRAFT".equals(doc.get("Status"))) throw new StockProblem("Chứng từ đã ghi sổ, không thể ghi lần nữa.");
         String type=(String)doc.get("DocumentType"); requireAuthority(type);
-        var lines=db.queryForList("SELECT ProductID,LocationID,Delta FROM dbo.BulkStockEntries WHERE InventoryDocID=?",docId);
+        Long orderId=null;
+        if ("SALE_ISSUE".equals(type)) {
+            // A stock draft can be posted much later, including after its order is cancelled.
+            var order=one("""
+                SELECT o.OrderID,o.Status FROM dbo.SalesOrders o WITH (UPDLOCK,HOLDLOCK)
+                JOIN dbo.SalesDeliveries d ON d.OrderID=o.OrderID WHERE d.InventoryDocID=?
+                """,docId);
+            if(!Set.of("CONFIRMED","FULFILLING").contains(order.get("Status")))
+                throw new StockProblem("Đơn không còn ở trạng thái được phép giao hàng.");
+            orderId=nullableId(order.get("OrderID"));
+            if("CONFIRMED".equals(order.get("Status")) && exists(
+                "SELECT COUNT(*) FROM dbo.Payments WHERE OrderID=? AND Direction='OUT' AND Status='SUCCEEDED'",orderId))
+                throw new StockProblem("Đơn đang hoàn tiền trước khi giao. Hãy hoàn hết và hủy đơn.");
+        }
+        var lines=db.queryForList("""
+            SELECT ProductID,LocationID,SUM(CASE WHEN Delta<0 THEN Delta ELSE 0 END) AS Delta
+            FROM dbo.BulkStockEntries WHERE InventoryDocID=? GROUP BY ProductID,LocationID
+            """,docId);
         var devices=db.queryForList("SELECT DeviceID,FromLocationID,ToLocationID FROM dbo.DeviceStockEntries WHERE InventoryDocID=?",docId);
         if(lines.isEmpty() && devices.isEmpty()) throw new StockProblem("Chứng từ chưa có dòng hàng.");
         StockLocks.all(db,
@@ -241,14 +269,17 @@ public class InventoryService {
             devices.stream().map(d->((Number)d.get("DeviceID")).longValue()).toList());
         for(long deviceId:devices.stream().map(d->((Number)d.get("DeviceID")).longValue()).distinct().toList())
             StockLocks.expireDeviceHold(db,deviceId);
-        for(var line:lines) if(((Number)line.get("Delta")).intValue()<0) {
+        for(var line:lines) {
             long product=((Number)line.get("ProductID")).longValue();long location=((Number)line.get("LocationID")).longValue();
-            int amount=-((Number)line.get("Delta")).intValue();
-            int allowance=availableBulk(product,location);
+            if(orderId!=null) saleableLocation(location); else activeLocation(location);
+            long amount=-((Number)line.get("Delta")).longValue();
+            if(amount<=0) continue;
+            long allowance=availableBulk(product,location);
             if(type.equals("SALE_ISSUE")) allowance+=db.queryForObject("""
                 SELECT COALESCE(SUM(r.Quantity),0) FROM dbo.BulkReservations r
-                JOIN dbo.SaleBulkIssues s ON s.SaleLineID=r.SaleLineID JOIN dbo.BulkStockEntries e ON e.BulkEntryID=s.BulkEntryID
-                WHERE e.InventoryDocID=? AND e.ProductID=? AND e.LocationID=? AND r.LocationID=e.LocationID
+                WHERE EXISTS (SELECT 1 FROM dbo.SaleBulkIssues s JOIN dbo.BulkStockEntries e ON e.BulkEntryID=s.BulkEntryID
+                  WHERE s.SaleLineID=r.SaleLineID AND e.InventoryDocID=? AND e.ProductID=?
+                    AND e.LocationID=? AND r.LocationID=e.LocationID)
                   AND r.Status='ACTIVE' AND r.ExpiresAt>SYSUTCDATETIME()
                 """,Integer.class,docId,product,location);
             if(allowance<amount) throw new StockProblem("Kho không đủ số lượng khả dụng, hoặc hàng đang được giữ.");
@@ -256,6 +287,11 @@ public class InventoryService {
         for(var entry:devices) {
             long device=((Number)entry.get("DeviceID")).longValue();
             Long current=deviceLocation(device),from=nullableId(entry.get("FromLocationID"));
+            Long to=nullableId(entry.get("ToLocationID"));
+            if(to!=null) activeLocation(to);
+            if(from!=null) {
+                if(orderId!=null) saleableLocation(from); else activeLocation(from);
+            }
             if(!Objects.equals(current,from)) throw new StockProblem("Máy đã thay đổi vị trí. Tải lại trước khi ghi sổ.");
             if(from!=null && exists("SELECT COUNT(*) FROM dbo.ActiveDeviceReservations WHERE DeviceID=?",device)) {
                 if(!type.equals("SALE_ISSUE") || !exists("""
@@ -267,7 +303,10 @@ public class InventoryService {
         }
         if (type.equals("SALE_ISSUE")) validateSaleQuantities(docId);
         if(db.update("UPDATE dbo.InventoryDocuments SET Status='POSTED',OccurredAt=SYSUTCDATETIME() WHERE InventoryDocID=? AND Status='DRAFT'",docId)!=1) throw new StockProblem("Phiếu đã được xử lý ở phiên khác.");
-        if(type.equals("SALE_ISSUE")) consumeSaleReservations(docId);
+        if(orderId!=null) {
+            consumeSaleReservations(docId);
+            sales.syncStatus(orderId);
+        }
         audit.writeCurrent("STOCK_POST","INVENTORY_DOC",(String)doc.get("DocumentCode"),"Ghi sổ "+type);
     }
 
@@ -287,16 +326,9 @@ public class InventoryService {
             "REV-"+UUID.randomUUID().toString().replace("-","").substring(0,24).toUpperCase(Locale.ROOT),actorId(),required(reason,2000,"Lý do đảo"));
         db.update("INSERT INTO dbo.BulkStockEntries(InventoryDocID,ProductID,LocationID,Delta,UnitCost) SELECT ?,ProductID,LocationID,-Delta,UnitCost FROM dbo.BulkStockEntries WHERE InventoryDocID=?",reversal,originalId);
         db.update("INSERT INTO dbo.DeviceStockEntries(InventoryDocID,DeviceID,FromLocationID,ToLocationID,UnitCost) SELECT ?,DeviceID,ToLocationID,FromLocationID,UnitCost FROM dbo.DeviceStockEntries WHERE InventoryDocID=?",reversal,originalId);
-        // A reversal may be posted only while the original movements are physically reversible.
-        var bulk=db.queryForList("SELECT ProductID,LocationID,Delta FROM dbo.BulkStockEntries WHERE InventoryDocID=?",reversal);
-        for(var row:bulk) if(((Number)row.get("Delta")).intValue()<0 && availableBulk(((Number)row.get("ProductID")).longValue(),((Number)row.get("LocationID")).longValue()) < -((Number)row.get("Delta")).intValue()) throw new StockProblem("Không thể đảo: hàng đã xuất hoặc đã giữ.");
-        for(var row:db.queryForList("SELECT DeviceID,FromLocationID FROM dbo.DeviceStockEntries WHERE InventoryDocID=?",reversal)) {
-            long device=((Number)row.get("DeviceID")).longValue();
-            if(!Objects.equals(deviceLocation(device),nullableId(row.get("FromLocationID")))) throw new StockProblem("Không thể đảo: máy đã di chuyển từ đó.");
-            if(exists("SELECT COUNT(*) FROM dbo.ActiveDeviceReservations WHERE DeviceID=?",device)) throw new StockProblem("Không thể đảo: máy đang được giữ cho đơn hàng.");
-        }
+        // Apply the same active-location, reservation and device-position rules as other postings.
+        post(reversal);
         db.update("INSERT INTO dbo.InventoryReversals(OriginalDocID,ReversalDocID) VALUES (?,?)",originalId,reversal);
-        db.update("UPDATE dbo.InventoryDocuments SET Status='POSTED',OccurredAt=SYSUTCDATETIME() WHERE InventoryDocID=?",reversal);
         audit.writeCurrent("STOCK_REVERSE","INVENTORY_DOC",String.valueOf(originalId),"Đảo phiếu "+doc.get("DocumentCode"));
         return reversal;
     }
@@ -316,7 +348,8 @@ public class InventoryService {
         StockLocks.product(db,product);
         int approved=((Number)item.get("ApprovedQuantity")).intValue();
         int used=db.queryForObject("SELECT COALESCE(SUM(Quantity),0) FROM dbo.RepairPartUsages WHERE QuoteItemID=?",Integer.class,quoteItemId);
-        if(used+quantity>approved) throw new StockProblem("Số lượng xuất vượt báo giá đã duyệt.");
+        if(quantity>approved-used) throw new StockProblem("Số lượng xuất vượt báo giá đã duyệt.");
+        activeLocation(locationId);
         if(availableBulk(product,locationId)<quantity) throw new StockProblem("Kho không đủ linh kiện còn khả dụng.");
         if(!exists("SELECT COUNT(*) FROM dbo.Products WHERE ProductID=? AND StockMode='BULK'",product)) throw new StockProblem("Linh kiện theo serial cần chọn từng thiết bị, không thể xuất số lượng.");
         long docId=insertId("INSERT INTO dbo.InventoryDocuments(DocumentCode,DocumentType,Status,CreatedBy,Reason) VALUES (?,'REPAIR_USE','POSTED',?,?)",
@@ -344,6 +377,8 @@ public class InventoryService {
             """,quoteItemId);
         if(!"ACCEPTED".equals(item.get("QuoteStatus")) || !Set.of("REPAIRING","WAITING_PARTS").contains(item.get("TicketStatus"))) throw new StockProblem("Linh kiện chỉ được xuất theo báo giá đã duyệt trong lúc sửa.");
         StockLocks.device(db,deviceId);
+        StockLocks.expireDeviceHold(db,deviceId);
+        activeLocation(locationId);
         long product=((Number)item.get("ProductID")).longValue();
         if(!exists("""
             SELECT COUNT(*) FROM dbo.Devices d JOIN dbo.Products p ON p.ProductID=d.ProductID
@@ -359,7 +394,7 @@ public class InventoryService {
         var costs=db.queryForList("""
             SELECT TOP 1 e.UnitCost FROM dbo.DeviceStockEntries e JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID
             WHERE e.DeviceID=? AND d.DocumentType='RECEIPT' AND d.Status='POSTED'
-            ORDER BY d.OccurredAt DESC,e.DeviceEntryID DESC
+            ORDER BY d.OccurredAt DESC,d.InventoryDocID DESC,e.DeviceEntryID DESC
             """,deviceId);
         BigDecimal cost=costs.isEmpty()?BigDecimal.ZERO:(BigDecimal)costs.getFirst().get("UnitCost");
         long deviceEntry=insertId("INSERT INTO dbo.DeviceStockEntries(InventoryDocID,DeviceID,FromLocationID,ToLocationID,UnitCost) VALUES (?,?,?,NULL,?)",docId,deviceId,locationId,cost);
@@ -371,7 +406,8 @@ public class InventoryService {
     private void requireAuthority(String type) {
         String auth=switch(type) {case "RECEIPT" -> "STOCK_RECEIVE";case "SALE_ISSUE" -> "STOCK_ISSUE";case "TRANSFER" -> "STOCK_TRANSFER";default -> "STOCK_ADJUST";};
         var login=org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-        if(login==null || login.getAuthorities().stream().noneMatch(a->a.getAuthority().equals(auth))) throw new org.springframework.security.access.AccessDeniedException("Bạn không có quyền thực hiện thao tác kho.");
+        if(login==null || login.getAuthorities().stream().noneMatch(a->a.getAuthority().equals(auth))
+            || ("SALE_ISSUE".equals(type) && !SalesService.has(login,"SALE_FULFILL"))) throw new org.springframework.security.access.AccessDeniedException("Bạn không có quyền thực hiện thao tác kho.");
     }
     private long saleOrder(long lineId,String type,Long product,Long device) {
         var row=one("SELECT o.OrderID,o.Status FROM dbo.SalesLines l JOIN dbo.SalesOrders o ON o.OrderID=l.OrderID WHERE l.SaleLineID=?",lineId);
@@ -381,11 +417,12 @@ public class InventoryService {
         return ((Number)row.get("OrderID")).longValue();
     }
     private void validateSaleQuantities(long docId) {
+        Map<Long,Long> proposedByLine=new HashMap<>();
         for(var row:db.queryForList("""
-            SELECT sb.SaleLineID, b.Quantity AS Ordered, SUM(-e.Delta) AS Proposed
+            SELECT sb.SaleLineID,e.LocationID,b.Quantity AS Ordered,SUM(-e.Delta) AS Proposed
             FROM dbo.BulkStockEntries e JOIN dbo.SaleBulkIssues sb ON sb.BulkEntryID=e.BulkEntryID
             JOIN dbo.BulkSaleLines b ON b.SaleLineID=sb.SaleLineID
-            WHERE e.InventoryDocID=? GROUP BY sb.SaleLineID,b.Quantity
+            WHERE e.InventoryDocID=? GROUP BY sb.SaleLineID,e.LocationID,b.Quantity
             """,docId)) {
             long line=((Number)row.get("SaleLineID")).longValue();
             int delivered=db.queryForObject("""
@@ -394,7 +431,16 @@ public class InventoryService {
                 JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID AND d.Status='POSTED'
                 WHERE s.SaleLineID=?
                 """,Integer.class,line);
-            if(delivered+((Number)row.get("Proposed")).intValue()>((Number)row.get("Ordered")).intValue()) throw new StockProblem("Xuất vượt số lượng đơn bán.");
+            long proposed=((Number)row.get("Proposed")).longValue();
+            if(delivered+proposedByLine.merge(line,proposed,Long::sum)>((Number)row.get("Ordered")).longValue())
+                throw new StockProblem("Xuất vượt số lượng đơn bán.");
+            var holds=one("""
+                SELECT COALESCE(SUM(Quantity),0) AS Held,
+                       COALESCE(SUM(CASE WHEN LocationID=? THEN Quantity ELSE 0 END),0) AS HeldHere
+                FROM dbo.BulkReservations WHERE SaleLineID=? AND Status='ACTIVE' AND ExpiresAt>SYSUTCDATETIME()
+                """,row.get("LocationID"),line);
+            if(nullableId(holds.get("Held"))>0 && nullableId(holds.get("HeldHere"))<proposed)
+                throw new StockProblem("Hãy xuất từ đúng kho và số lượng đã giữ cho dòng đơn.");
         }
         for(var row:db.queryForList("SELECT sd.SaleLineID FROM dbo.DeviceStockEntries e JOIN dbo.SaleDeviceIssues sd ON sd.DeviceEntryID=e.DeviceEntryID WHERE e.InventoryDocID=?",docId)) {
             if(exists("SELECT COUNT(*) FROM dbo.SaleDeviceIssues i JOIN dbo.DeviceStockEntries e ON e.DeviceEntryID=i.DeviceEntryID JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID AND d.Status='POSTED' WHERE i.SaleLineID=?",row.get("SaleLineID"))) throw new StockProblem("Máy này đã được giao cho đơn bán.");
@@ -443,9 +489,13 @@ public class InventoryService {
     private Long deviceLocation(long device) {
         var rows=db.queryForList("""
            SELECT e.ToLocationID FROM dbo.DeviceStockEntries e JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID
-           WHERE e.DeviceID=? AND d.Status='POSTED' ORDER BY d.OccurredAt DESC,e.DeviceEntryID DESC
+           WHERE e.DeviceID=? AND d.Status='POSTED' ORDER BY d.OccurredAt DESC,d.InventoryDocID DESC,e.DeviceEntryID DESC
            """,device);
         return rows.isEmpty()?null:nullableId(rows.getFirst().get("ToLocationID"));
+    }
+    private void saleableLocation(long id) {
+        if(!exists("SELECT COUNT(*) FROM dbo.StockLocations WHERE LocationID=? AND IsActive=1 AND LocationType='SALEABLE'",id))
+            throw new StockProblem("Chỉ có thể giữ hoặc xuất bán hàng từ kho bán đang hoạt động.");
     }
     private void activeLocation(long id) {if(!exists("SELECT COUNT(*) FROM dbo.StockLocations WHERE LocationID=? AND IsActive=1",id)) throw new StockProblem("Vị trí kho không tồn tại hoặc đã đóng.");}
     private void activeLocationIfExists(long id) {if(!exists("SELECT COUNT(*) FROM dbo.StockLocations WHERE LocationID=?",id)) throw new StockProblem("Vị trí không tồn tại.");}

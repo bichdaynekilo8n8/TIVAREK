@@ -159,12 +159,12 @@ public class ReportService {
           SELECT e.ProductID,SUM(CONVERT(bigint,e.Delta)) Qty
           FROM dbo.BulkStockEntries e
           JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID AND d.Status='POSTED'
-          JOIN dbo.StockLocations loc ON loc.LocationID=e.LocationID AND loc.LocationType='SALEABLE'
+          JOIN dbo.StockLocations loc ON loc.LocationID=e.LocationID AND loc.LocationType='SALEABLE' AND loc.IsActive=1
           GROUP BY e.ProductID
         ), held AS (
           SELECT b.ProductID,SUM(CONVERT(bigint,r.Quantity)) Qty
           FROM dbo.BulkReservations r JOIN dbo.BulkSaleLines b ON b.SaleLineID=r.SaleLineID
-          JOIN dbo.StockLocations loc ON loc.LocationID=r.LocationID AND loc.LocationType='SALEABLE'
+          JOIN dbo.StockLocations loc ON loc.LocationID=r.LocationID AND loc.LocationType='SALEABLE' AND loc.IsActive=1
           WHERE r.Status='ACTIVE' AND r.ExpiresAt>SYSUTCDATETIME()
           GROUP BY b.ProductID
         )
@@ -212,9 +212,13 @@ public class ReportService {
               JOIN dbo.InventoryDocuments d ON d.InventoryDocID=e.InventoryDocID AND d.Status='POSTED'
             )
             SELECT COUNT_BIG(*) FROM latest x
-            JOIN dbo.StockLocations loc ON loc.LocationID=x.ToLocationID AND loc.LocationType='SALEABLE'
+            JOIN dbo.StockLocations loc ON loc.LocationID=x.ToLocationID AND loc.LocationType='SALEABLE' AND loc.IsActive=1
             JOIN dbo.Devices device ON device.DeviceID=x.DeviceID AND device.OwnerCustomerID IS NULL
-            WHERE x.rn=1
+            WHERE x.rn=1 AND NOT EXISTS (
+                SELECT 1 FROM dbo.ActiveDeviceReservations a
+                JOIN dbo.DeviceReservations r ON r.ReservationID=a.ReservationID
+                WHERE a.DeviceID=x.DeviceID AND r.Status='ACTIVE' AND r.ExpiresAt>SYSUTCDATETIME()
+            )
             """);
     }
 

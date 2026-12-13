@@ -2,6 +2,7 @@ package com.tivarek.auth;
 
 import com.tivarek.auth.PasswordChangeService.PasswordChangeProblem;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.dao.DataAccessException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -30,7 +31,9 @@ public class PasswordChangeController {
             return "redirect:/login?passwordChanged";
         } catch (PasswordChangeProblem e) {
             model.addAttribute("failure", e.getMessage());
-            return "auth/change-password";
+        } catch (DataAccessException unavailable) {
+            model.addAttribute("failure", "Chưa thể đổi mật khẩu. Vui lòng thử lại sau.");
         }
+        return "auth/change-password";
     }
 }

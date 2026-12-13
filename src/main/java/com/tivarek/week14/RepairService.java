@@ -1,5 +1,6 @@
 package com.tivarek.week14;
 
+import com.tivarek.week10.Money;
 import com.tivarek.week8.AuditService;
 import com.tivarek.week16.WarrantyIssuanceService;
 import com.tivarek.week12.InventoryService;
@@ -52,7 +53,7 @@ public class RepairService {
     }
 
     @PreAuthorize("hasAuthority('REPAIR_READ')")
-    public List<Map<String,Object>> requests() {return db.queryForList("SELECT TOP 100 RequestID,RequestCode,ContactName,ContactPhone,DeviceAndProblem,Status,CreatedAt FROM dbo.RepairRequests ORDER BY RequestID DESC");}
+    public List<Map<String,Object>> requests() {return db.queryForList("SELECT TOP 100 RequestID,RequestCode,ContactName,ContactPhone,DeviceAndProblem,PreferredAt,Status,CreatedAt FROM dbo.RepairRequests ORDER BY RequestID DESC");}
     @PreAuthorize("hasAuthority('REPAIR_READ')")
     public List<Map<String,Object>> tickets() {return db.queryForList("""
         SELECT TOP 100 t.RepairTicketID,t.TicketCode,t.Status,t.ReceivedAt,c.FullName,d.AssetTag,d.DeviceDescription,u.LoginName AS Technician
@@ -80,10 +81,11 @@ public class RepairService {
     public List<Map<String,Object>> ownQuotes() {
         Long id=ownCustomerId();if(id==null)return List.of();
         return db.queryForList("""
-          SELECT q.QuoteID,t.TicketCode,q.QuoteNo,q.Status,q.ValidUntil,
+          SELECT q.QuoteID,t.TicketCode,q.QuoteNo,
+               CASE WHEN q.Status IN ('DRAFT','SENT') AND q.ValidUntil<=SYSUTCDATETIME() THEN 'EXPIRED' ELSE q.Status END AS Status,q.ValidUntil,
           (SELECT COALESCE(SUM(ROUND((i.Quantity*i.UnitPrice-i.DiscountAmount)*(1+i.TaxRate/100),2)),0) FROM dbo.QuoteItems i WHERE i.QuoteID=q.QuoteID) AS Total
           FROM dbo.RepairQuotes q JOIN dbo.RepairTickets t ON t.RepairTicketID=q.RepairTicketID
-          WHERE t.CustomerID=? ORDER BY q.QuoteID DESC
+          WHERE t.CustomerID=? AND q.Status IN ('SENT','ACCEPTED','REJECTED') ORDER BY q.QuoteID DESC
           """,id);
     }
     @PreAuthorize("hasAuthority('CUSTOMER_SELF_READ')")
@@ -105,7 +107,7 @@ public class RepairService {
     @Transactional
     public void addService(String code,String name,BigDecimal price,int days) {
         code=required(code,40,"Mã dịch vụ").toUpperCase(Locale.ROOT);name=required(name,180,"Tên dịch vụ");
-        if(!code.matches("[A-Z0-9_-]{3,40}") || price==null || price.signum()<0 || price.scale()>2 || days<0 || days>3650)throw new RepairProblem("Mã, giá hoặc số ngày bảo hành không hợp lệ.");
+        if(!code.matches("[A-Z0-9_-]{3,40}") || !Money.valid(price) || days<0 || days>3650)throw new RepairProblem("Mã, giá hoặc số ngày bảo hành không hợp lệ.");
         db.update("INSERT INTO dbo.Services(ServiceCode,Name,SuggestedPrice,DefaultWarrantyDays) VALUES (?,?,?,?)",code,name,price,days);
         audit.writeCurrent("REPAIR_SERVICE_CREATE","SERVICE",code,name);
     }
@@ -127,7 +129,8 @@ public class RepairService {
     public List<Map<String,Object>> history(long id) {return db.queryForList("SELECT FromStatus,ToStatus,Note,IsPublic,OccurredAt FROM dbo.RepairEvents WHERE RepairTicketID=? ORDER BY RepairEventID",id);}
     @PreAuthorize("hasAuthority('REPAIR_READ')")
     public List<Map<String,Object>> quotes(long id) {return db.queryForList("""
-        SELECT q.QuoteID,q.QuoteNo,q.Status,q.CreatedAt,q.ValidUntil,q.RespondedAt,q.ApprovalEvidence,
+        SELECT q.QuoteID,q.QuoteNo,
+               CASE WHEN q.Status IN ('DRAFT','SENT') AND q.ValidUntil<=SYSUTCDATETIME() THEN 'EXPIRED' ELSE q.Status END AS Status,q.CreatedAt,q.ValidUntil,q.RespondedAt,q.ApprovalEvidence,
                (SELECT COALESCE(SUM(ROUND((i.Quantity*i.UnitPrice-i.DiscountAmount)*(1+i.TaxRate/100),2)),0) FROM dbo.QuoteItems i WHERE i.QuoteID=q.QuoteID) AS Total
         FROM dbo.RepairQuotes q WHERE q.RepairTicketID=? ORDER BY q.QuoteNo DESC
         """,id);}
@@ -164,7 +167,11 @@ public class RepairService {
             var request=one("SELECT Status,CustomerID FROM dbo.RepairRequests WITH (UPDLOCK,HOLDLOCK) WHERE RequestID=?",requestId);
             if(!Set.of("NEW","CONTACTED","ACCEPTED").contains(request.get("Status"))) throw new RepairProblem("Yêu cầu đã hủy.");
             if(exists("SELECT COUNT(*) FROM dbo.RepairTickets WHERE RequestID=?",requestId)) throw new RepairProblem("Yêu cầu đã tạo phiếu tiếp nhận.");
-            if(customerId==null && request.get("CustomerID")!=null) customerId=((Number)request.get("CustomerID")).longValue();
+            if(request.get("CustomerID") instanceof Number owner) {
+                if(customerId!=null && customerId.longValue()!=owner.longValue())
+                    throw new RepairProblem("Khách hàng không trùng với hồ sơ đã gửi yêu cầu.");
+                customerId=owner.longValue();
+            }
         }
         if(customerId==null) {
             newName=required(newName,180,"Tên khách hàng");newPhone=phone(newPhone);
@@ -212,10 +219,13 @@ public class RepairService {
             "READY",Set.of("REPAIRING","CANCELLED"),
             "DELIVERED",Set.<String>of(),"CANCELLED",Set.<String>of());
         if(!transitions.getOrDefault(current,Set.of()).contains(next))throw new RepairProblem("Không thể chuyển trạng thái "+current+" → "+next+".");
-        if(Set.of("REPAIRING","READY").contains(next) && exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT'",ticketId)) throw new RepairProblem("Vẫn còn báo giá đang chờ khách phản hồi.");
+        if(Set.of("REPAIRING","READY").contains(next) && exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT' AND ValidUntil>SYSUTCDATETIME()",ticketId)) throw new RepairProblem("Vẫn còn báo giá đang chờ khách phản hồi.");
         if("REPAIRING".equals(next) && "WAITING_APPROVAL".equals(current) && !exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='ACCEPTED'",ticketId)) throw new RepairProblem("Chưa có báo giá được khách duyệt.");
-        if("WAITING_APPROVAL".equals(next) && !exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT'",ticketId)) throw new RepairProblem("Chưa có báo giá đã gửi khách.");
-        db.update("UPDATE dbo.RepairTickets SET Status=? WHERE RepairTicketID=?",next,ticketId);
+        if("WAITING_APPROVAL".equals(next) && !exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT' AND ValidUntil>SYSUTCDATETIME()",ticketId)) throw new RepairProblem("Chưa có báo giá đã gửi khách.");
+        if("CANCELLED".equals(next)) {
+            db.update("UPDATE dbo.RepairQuotes SET Status='CANCELLED' WHERE RepairTicketID=? AND Status IN ('DRAFT','SENT')",ticketId);
+            db.update("UPDATE dbo.RepairTickets SET Status='CANCELLED',ClosedAt=SYSUTCDATETIME() WHERE RepairTicketID=?",ticketId);
+        } else db.update("UPDATE dbo.RepairTickets SET Status=? WHERE RepairTicketID=?",next,ticketId);
         event(ticketId,current,next,required(note,2000,"Ghi chú"),publicNote);
         audit.writeCurrent("REPAIR_STATUS","REPAIR_TICKET",String.valueOf(ticketId),current+" → "+next);
     }
@@ -225,7 +235,7 @@ public class RepairService {
     public long quote(long ticketId,String kind,long referenceId,int quantity,BigDecimal price) {
         var t=lockedTicket(ticketId);
         if(!Set.of("DIAGNOSING","WAITING_APPROVAL","REPAIRING","WAITING_PARTS").contains(t.get("Status"))) throw new RepairProblem("Phiếu chưa ở giai đoạn báo giá.");
-        if(quantity<=0 || quantity>10000 || price==null || price.signum()<0 || price.scale()>2 || price.precision()>19) throw new RepairProblem("Số lượng/đơn giá không hợp lệ.");
+        if(quantity<=0 || quantity>10000 || !Money.valid(price)) throw new RepairProblem("Số lượng/đơn giá không hợp lệ.");
         if(kind==null || !Set.of("SERVICE","PART").contains(kind)) throw new RepairProblem("Chọn công sửa hoặc linh kiện.");
         var reference=kind.equals("SERVICE")?one("SELECT Name,DefaultWarrantyDays FROM dbo.Services WHERE ServiceID=?",referenceId):one("SELECT Name,StockMode FROM dbo.Products WHERE ProductID=? AND IsActive=1",referenceId);
         int warranty=kind.equals("SERVICE")?((Number)reference.get("DefaultWarrantyDays")).intValue():warranties.repairPartDays(referenceId);
@@ -243,10 +253,12 @@ public class RepairService {
     @PreAuthorize("hasAuthority('REPAIR_QUOTE')")
     @Transactional(isolation=Isolation.SERIALIZABLE)
     public void addQuoteLine(long ticketId,long quoteId,String kind,long referenceId,int quantity,BigDecimal price) {
-        lockedTicket(ticketId);
-        var quote=one("SELECT Status FROM dbo.RepairQuotes WITH (UPDLOCK,HOLDLOCK) WHERE QuoteID=? AND RepairTicketID=?",quoteId,ticketId);
+        var ticket=lockedTicket(ticketId);
+        if(Set.of("DELIVERED","CANCELLED").contains(ticket.get("Status")))
+            throw new RepairProblem("Phiếu sửa đã đóng, không thể bổ sung báo giá.");
+        var quote=one("SELECT Status FROM dbo.RepairQuotes WITH (UPDLOCK,HOLDLOCK) WHERE QuoteID=? AND RepairTicketID=? AND ValidUntil>SYSUTCDATETIME()",quoteId,ticketId);
         if(!"DRAFT".equals(quote.get("Status")))throw new RepairProblem("Chỉ bổ sung dòng cho báo giá nháp.");
-        if(quantity<=0||quantity>10000||price==null||price.signum()<0||price.scale()>2||price.precision()>19)throw new RepairProblem("Số lượng/đơn giá không hợp lệ.");
+        if(quantity<=0||quantity>10000||!Money.valid(price))throw new RepairProblem("Số lượng/đơn giá không hợp lệ.");
         if(kind==null || !Set.of("SERVICE","PART").contains(kind))throw new RepairProblem("Loại dòng không hợp lệ.");
         var ref=kind.equals("SERVICE")?one("SELECT Name,DefaultWarrantyDays FROM dbo.Services WHERE ServiceID=?",referenceId):one("SELECT Name FROM dbo.Products WHERE ProductID=? AND IsActive=1",referenceId);
         int warranty=kind.equals("SERVICE")?((Number)ref.get("DefaultWarrantyDays")).intValue():warranties.repairPartDays(referenceId);
@@ -290,7 +302,7 @@ public class RepairService {
         if(!"SENT".equals(q.get("Status")))throw new RepairProblem("Báo giá đã được xử lý.");
         Object until=q.get("ValidUntil");
         LocalDateTime deadline=until instanceof java.sql.Timestamp t?t.toLocalDateTime():(LocalDateTime)until;
-        if(deadline.isBefore(LocalDateTime.now(ZoneOffset.UTC)))throw new RepairProblem("Báo giá hết hạn.");
+        if(!deadline.isAfter(LocalDateTime.now(ZoneOffset.UTC)))throw new RepairProblem("Báo giá hết hạn.");
         db.update("UPDATE dbo.RepairQuotes SET Status=?,RespondedAt=SYSUTCDATETIME(),ApprovalEvidence=? WHERE QuoteID=?",accepted?"ACCEPTED":"REJECTED",evidence,quoteId);
         String current=(String)ticket.get("Status");
         event(ticketId,current,current,accepted?"Khách đã chấp thuận báo giá":"Khách đã từ chối báo giá",true);
@@ -331,10 +343,19 @@ public class RepairService {
     public void handover(long ticketId,BigDecimal payment,String method,String evidence) {
         var t=lockedTicket(ticketId);
         if(!"READY".equals(t.get("Status"))) throw new RepairProblem("Máy phải ở trạng thái sửa xong trước khi bàn giao.");
-        if(exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT'",ticketId)) throw new RepairProblem("Chưa hoàn tất phản hồi tất cả báo giá.");
+        if(exists("SELECT COUNT(*) FROM dbo.RepairQuotes WHERE RepairTicketID=? AND Status='SENT' AND ValidUntil>SYSUTCDATETIME()",ticketId)) throw new RepairProblem("Chưa hoàn tất phản hồi tất cả báo giá.");
+        if(exists("""
+            SELECT COUNT(*) FROM dbo.RepairQuotes q
+            JOIN dbo.QuoteItems i ON i.QuoteID=q.QuoteID
+            JOIN dbo.QuotePartItems p ON p.QuoteItemID=i.QuoteItemID
+            WHERE q.RepairTicketID=? AND q.Status='ACCEPTED'
+              AND i.Quantity>COALESCE((SELECT SUM(u.Quantity) FROM dbo.RepairPartUsages u
+                                      WHERE u.QuoteItemID=i.QuoteItemID),0)
+            """,ticketId))
+            throw new RepairProblem("Còn linh kiện đã duyệt chưa xuất đủ. Chuyển về trạng thái đang sửa để ghi nhận trước khi bàn giao.");
         BigDecimal due=due(ticketId);
         if(payment==null) payment=BigDecimal.ZERO;
-        if(payment.signum()<0 || payment.scale()>2 || payment.precision()>19 || payment.compareTo(due)>0) throw new RepairProblem("Số tiền thu không hợp lệ hoặc vượt số phải thu.");
+        if(!Money.valid(payment) || payment.compareTo(due)>0) throw new RepairProblem("Số tiền thu không hợp lệ hoặc vượt số phải thu.");
         if(payment.compareTo(due)<0) throw new RepairProblem("Chưa thu đủ tiền đã duyệt để bàn giao.");
         if(payment.signum()>0) {
             if(method==null || !Set.of("CASH","BANK_TRANSFER").contains(method)) throw new RepairProblem("Chọn tiền mặt hoặc chuyển khoản.");
@@ -343,6 +364,7 @@ public class RepairService {
                 VALUES (?,?,'IN',?,?,'SUCCEEDED',?,?)
                 """,randomCode("PAY"),ticketId,payment,method,"REPAIR_HANDOVER_"+ticketId,actor());
         }
+        db.update("UPDATE dbo.RepairQuotes SET Status='CANCELLED' WHERE RepairTicketID=? AND Status IN ('DRAFT','SENT')",ticketId);
         db.update("UPDATE dbo.RepairTickets SET Status='DELIVERED',ClosedAt=SYSUTCDATETIME() WHERE RepairTicketID=?",ticketId);
         warranties.issueDeliveredRepair(ticketId);
         event(ticketId,"READY","DELIVERED","Bàn giao: "+required(evidence,500,"Biên nhận bàn giao"),true);
